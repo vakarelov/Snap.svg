@@ -622,7 +622,8 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
                     try {
                         let box;
                         if (matrix && !matrix.isIdentity()) {
-                            const t = el.attr("transform");
+                            // attr("transform") returns a transform object; keep the attribute string to restore it.
+                            const t = el.node.getAttribute("transform") || "";
                             el.addTransform(matrix);
                             box = el.node.getBBox();
                             el.attr("transform", t);

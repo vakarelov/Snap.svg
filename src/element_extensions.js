@@ -1579,6 +1579,7 @@
 
             //Start
             const smv = (x, y) => {
+                params.localPoint = params.globalPoint = undefined;
                 original_opacity = this.attr("opacity") || 1;
                 params.clone = el.clone();
                 params.clone.attr({opacity: original_opacity * .5})
@@ -1612,25 +1613,33 @@
 
             //End
             const emv = () => {
+                const clone = params.clone, opacity = original_opacity;
                 const recover = () => {
-                    el.attr({opacity: original_opacity});
-                    params.clone && params.clone.remove();
+                    el.attr({opacity: opacity});
+                    clone && clone.remove();
                 }
                 if (!params.localPoint) return recover();
 
-                if (end_event) {
-                    local_eve.a(end_event, this, params);
-                } else {
-                    local_eve.a(["drag", "make_draggable", "end", this.id], this, params);
-                }
-                // console.log("end", localPt.x, localPt.y)
-                if (animate) {
-                    params.clone.animateTransform(original_trans, animate, mina.easeinout, recover)
-                } else {
-                    params.clone.transform(original_trans);
-                    recover();
-                }
+                // The drop listeners run asynchronously (eve.a) and read the clone where it was dropped:
+                // put it back only once they are done.
+                const back = () => {
+                    if (animate) {
+                        clone.animateTransform(original_trans, animate, mina.easeinout, recover)
+                    } else {
+                        clone.transform(original_trans);
+                        recover();
+                    }
+                };
+                const done = (end_event) ? local_eve.a(end_event, this, params)
+                    : local_eve.a(["drag", "make_draggable", "end", this.id], this, params);
+                Promise.all(Array.isArray(done) ? done : []).then(back, back);
             };
+
+            // A short drag that moved is a drag, not a click.
+            const click = (typeof alt_click === "function") ? function () {
+                const p = params.localPoint;
+                if (!p || Math.abs(p.x) + Math.abs(p.y) < 4) return alt_click.apply(this, arguments);
+            } : alt_click;
 
             return this.drag((dx, dy, x, y, ev) => {
                     ev.stopPropagation();
@@ -1643,7 +1652,7 @@
                     ev.stopPropagation();
                     // console.log(ev);
                     emv();
-                }, undefined, undefined, undefined, alt_click
+                }, undefined, undefined, undefined, click
             );
         }
 
