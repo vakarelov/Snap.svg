@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// build: 2026-10-08
+// build: 2026-12-02
 
 // @ts-nocheck
 // Copyright (c) 2017 Adobe Systems Incorporated. All rights reserved.
@@ -92,6 +92,14 @@
     let isGlobalPaused = false;
     const pausedAnimations = new Map();
     let timerOverridesInstalled = false;
+    // Virtual time: null while mina runs on the real clock, otherwise the current virtual time in ms.
+    let virtualNow = null;
+    let virtualReversible = false;
+    let virtualRunning = false;
+    let virtualStart = 0;        // virtual time at which virtual time was enabled
+    let virtualParametric = null; // {min, max} in ms from virtualStart, or null for plain ms
+    const VIRTUAL_STEP_LIMIT = 100000;
+    const VIRTUAL_MIN_INTERVAL = 1;
 
     /**
      * @typedef {(number|number[])} AnimationValue
@@ -123,6 +131,10 @@
      * @returns {void}
      */
     function frame(timeStamp) {
+        // Virtual time: frames are stepped by mina.setTime / mina.advanceTime, not by requestAnimationFrame.
+        if (virtualNow !== null) {
+            return;
+        }
         // Manual invokation?
         if (!timeStamp) {
             // Frame loop stopped?
@@ -178,6 +190,65 @@
     }
 
     /**
+     * Updates every registered animation for the current virtual time.
+     *
+     * Animations that have not started yet are applied first (latest start first), then the started ones in
+     * start order. When several animations drive the same value, the most recently started one wins, and
+     * before any has started, the next one to start sets its start value. This makes seeking backward show
+     * the state the timeline had at that time.
+     *
+     * Finish callbacks and the `snap.mina.finish` event fire once. In reversible mode finished animations stay
+     * registered, so seeking back before their end shows them in progress again.
+     *
+     * @returns {void}
+     */
+    function virtualFrame() {
+        const list = [];
+        for (const id in animations) if (animations.hasOwnProperty(id)) {
+            const a = animations[id];
+            list.push({a: a, pending: a.get() < a.b});
+        }
+        list.sort(function (x, y) {
+            if (x.pending !== y.pending) {
+                return x.pending ? -1 : 1;
+            }
+            return x.pending ? y.a.b - x.a.b : x.a.b - y.a.b;
+        });
+        list.forEach(function (item) {
+            const a = item.a;
+            if (animations[a.id] !== a) {
+                return; // stopped by a callback during this step
+            }
+            const d = a.dur / a.spd;
+            let s = d > 0 ? (a.get() - a.b) / d : 1;
+            if (s < 0) {
+                s = 0;
+            }
+            if (s < 1 - 1e-9) { // tolerance: the clock stops exactly at b + d, which can round to just under 1
+                a.s = s;
+                a.update(false);
+                return;
+            }
+            a.s = 1;
+            if (!a._virtualFinished) {
+                a._virtualFinished = true;
+                if (!virtualReversible) {
+                    delete animations[a.id];
+                    if (last === a) last = undefined;
+                }
+                createTimeoutEntry(function () {
+                    eve(["snap", "mina", "finish", a.id], a);
+                }, 0, [], false);
+                if (a._finish) {
+                    a._finish.forEach((f) => f(a));
+                    a._finish = undefined;
+                }
+            }
+            a.update(true);
+        });
+    }
+
+    /**
      * Generates a unique animation identifier.
      *
      * @returns {string}
@@ -212,9 +283,18 @@
     }
 
 
-    const timer = Date.now || function () {
+    const realTimer = Date.now || function () {
         return +new Date;
     };
+
+    /**
+     * The mina clock: real time, or the virtual time while virtual time is enabled.
+     *
+     * @returns {number}
+     */
+    function timer() {
+        return virtualNow === null ? realTimer() : virtualNow;
+    }
 
     const TIMEOUT_PREFIX = "mina-t-";
     const INTERVAL_PREFIX = "mina-i-";
@@ -290,6 +370,10 @@
     function armTimeout(entry, wait) {
         entry.remaining = Math.max(0, wait || 0);
         entry.start = timer();
+        if (virtualNow !== null) {
+            entry.paused = false;
+            return; // fired by mina.setTime / mina.advanceTime
+        }
         entry.nativeHandle = nativeSetTimeout(function () {
             runManagedTimeout(entry.id, "native");
         }, entry.remaining);
@@ -388,6 +472,11 @@
     function armInterval(entry, wait) {
         entry.remaining = Math.max(0, wait || 0);
         entry.start = timer();
+        if (virtualNow !== null) {
+            entry.remaining = Math.max(VIRTUAL_MIN_INTERVAL, entry.remaining);
+            entry.paused = false;
+            return; // fired by mina.setTime / mina.advanceTime
+        }
         entry.nativeHandle = nativeSetTimeout(function () {
             runManagedInterval(entry.id);
         }, entry.remaining);
@@ -420,8 +509,8 @@
         if (!entry || entry.cleared || entry.paused) {
             return;
         }
-        if (entry.nativeHandle != null) {
-            nativeClearTimeout(entry.nativeHandle);
+        if (entry.nativeHandle != null || virtualNow !== null) {
+            if (entry.nativeHandle != null) nativeClearTimeout(entry.nativeHandle);
             const elapsed = entry.start != null ? (timer() - entry.start) : 0;
             entry.remaining = Math.max(0, entry.remaining - elapsed);
         } else {
@@ -2604,6 +2693,14 @@
         clearTimeout: true,
         clearInterval: true,
         trakSkippedFrames: true,
+        enableVirtualTime: true,
+        disableVirtualTime: true,
+        isVirtualTime: true,
+        holdVirtualTime: true,
+        whenVirtualTimeSettled: true,
+        isVirtualTimeIdle: true,
+        setTime: true,
+        advanceTime: true,
         cubic_bezier: true,
         getLast: true
     };
@@ -2658,13 +2755,13 @@
      * @returns {void}
      */
     mina.setSpeed = function (speed, skip) {
-        if (speed) {
-            global_speed = speed;
+        if (speed > 0) {
+            global_speed = +speed;
         } else {
             global_speed = 1;
         }
         Object.values(animations).forEach(function (anim) {
-            anim.speed(speed);
+            anim.speed(global_speed);
         });
         if (skip) this.setSkip(skip);
     };
@@ -2852,6 +2949,17 @@
     };
 
     /**
+     * Converts a delay in timeline milliseconds into clock milliseconds under the global speed.
+     * Speed 2 halves the wait, matching animations, which run `dur / speed` long.
+     *
+     * @param {number} delay
+     * @returns {number}
+     */
+    function scaledDelay(delay) {
+        return Math.max(0, (+delay || 0) / global_speed);
+    }
+
+    /**
      * Schedules a timeout that respects the global mina speed multiplier.
      *
      * @param {Function} callback Handler to invoke.
@@ -2860,7 +2968,7 @@
      * @returns {number}
      */
     mina.setTimeout = function (callback, deley, ...args) {
-        const delay = Math.max(0, (+deley || 0) * global_speed);
+        const delay = scaledDelay(deley);
         return createTimeoutEntry(callback, delay, args, false);
     }
 
@@ -2874,7 +2982,7 @@
      * @returns {number}
      */
     mina.setTimeoutAmin = function (callback, deley, ...args) {
-        const delay = Math.max(0, (+deley || 0) * global_speed);
+        const delay = scaledDelay(deley);
         return createTimeoutEntry(callback, delay, args, true);
     }
 
@@ -2887,7 +2995,7 @@
      * @returns {number|void}
      */
     mina.setTimeoutNow = function (callback, deley, ...args) {
-        const delay = Math.max(0, (+deley || 0) * global_speed);
+        const delay = scaledDelay(deley);
         return delay ? createTimeoutEntry(callback, delay, args) : callback(...args);
     }
 
@@ -2900,7 +3008,7 @@
      * @returns {number}
      */
     mina.setInterval = function (callback, interval, ...args) {
-        const duration = Math.max(0, (+interval || 0) * global_speed);
+        const duration = scaledDelay(interval);
         return createIntervalEntry(callback, duration, args);
     };
 
@@ -2955,6 +3063,349 @@
         }
         return last;
     }
+
+    /**
+     * Moves mina from one clock to the other (or to another virtual start time) without a jump:
+     * running animations and timers keep their progress.
+     *
+     * @param {number|null} newVirtualNow Virtual time to switch to, or `null` for the real clock.
+     * @returns {void}
+     */
+    function switchClock(newVirtualNow) {
+        const running = [];
+        managedTimeouts.forEach(function (entry) {
+            if (!entry.paused && !entry.cleared) {
+                pauseManagedTimeout(entry);
+                running.push(entry);
+            }
+        });
+        managedIntervals.forEach(function (entry) {
+            if (!entry.paused && !entry.cleared) {
+                pauseManagedInterval(entry);
+                running.push(entry);
+            }
+        });
+        const from = timer();
+        const to = newVirtualNow === null ? realTimer() : newVirtualNow;
+        const shift = to - from;
+        for (const id in animations) if (animations.hasOwnProperty(id)) {
+            const a = animations[id];
+            if (shift && a.get === timer) {
+                a.b += shift;
+            }
+        }
+        virtualNow = newVirtualNow;
+        running.forEach(function (entry) {
+            if (managedTimeouts.get(entry.id) === entry) {
+                resumeManagedTimeout(entry);
+            } else if (managedIntervals.get(entry.id) === entry) {
+                resumeManagedInterval(entry);
+            }
+        });
+    }
+
+    /**
+     * Finds the managed timer that is due first, at or before `limit`.
+     *
+     * @param {number} limit
+     * @returns {{entry: Object, interval: boolean, due: number}|null}
+     */
+    function nextVirtualEntry(limit) {
+        let next = null;
+        const check = function (interval) {
+            return function (entry) {
+                if (entry.paused || entry.cleared) {
+                    return;
+                }
+                const due = entry.start + entry.remaining;
+                if (due <= limit && (!next || due < next.due)) {
+                    next = {entry: entry, interval: interval, due: due};
+                }
+            };
+        };
+        managedTimeouts.forEach(check(false));
+        managedIntervals.forEach(check(true));
+        return next;
+    }
+
+    /**
+     * Finds the earliest end time, after the current virtual time and at or before `limit`, of an animation
+     * that runs on the mina clock and has not finished yet.
+     *
+     * @param {number} limit
+     * @returns {number|null}
+     */
+    function nextAnimationEnd(limit) {
+        let next = null;
+        for (const id in animations) if (animations.hasOwnProperty(id)) {
+            const a = animations[id];
+            if (a._virtualFinished || a.get !== timer) {
+                continue;
+            }
+            const end = a.b + a.dur / a.spd;
+            if (end > virtualNow && end <= limit && (next === null || end < next)) {
+                next = end;
+            }
+        }
+        return next;
+    }
+
+    /**
+     * Moves the virtual clock to `target`. The clock stops at every timer due time and animation end on the
+     * way, in time order, with the animations updated to that time, so work started by a timer or a finish
+     * callback begins when it should.
+     *
+     * @param {number} target
+     * @returns {void}
+     */
+    function runVirtualTime(target) {
+        if (virtualRunning) {
+            console.warn("[mina] setTime called from a timer or animation callback; ignored", target);
+            return;
+        }
+        virtualRunning = true;
+        try {
+            let steps = 0;
+            for (;;) {
+                const next = nextVirtualEntry(target);
+                const animationEnd = nextAnimationEnd(target);
+                if (animationEnd !== null && (!next || animationEnd <= next.due)) {
+                    virtualNow = animationEnd;
+                    virtualFrame();
+                } else if (next) {
+                    if (next.due > virtualNow) {
+                        virtualNow = next.due;
+                        virtualFrame();
+                    }
+                    if (next.interval) {
+                        runManagedInterval(next.entry.id);
+                    } else {
+                        runManagedTimeout(next.entry.id, "virtual");
+                    }
+                } else if (virtualNow !== target) {
+                    virtualNow = target;
+                    virtualFrame();
+                } else {
+                    break;
+                }
+                if (++steps > VIRTUAL_STEP_LIMIT) {
+                    console.warn("[mina] virtual time: too many timer callbacks before", target);
+                    break;
+                }
+            }
+        } finally {
+            virtualRunning = false;
+        }
+    }
+
+    function requireVirtualTime(name) {
+        if (virtualNow === null) {
+            throw new Error("mina." + name + ": virtual time is not enabled (call mina.enableVirtualTime first)");
+        }
+    }
+
+    function parseParametric(parametric) {
+        if (parametric == null || parametric === false) {
+            return null;
+        }
+        const min = +parametric.min;
+        const max = +parametric.max;
+        if (!isFinite(min) || !isFinite(max) || min === max) {
+            throw new Error("mina.enableVirtualTime: parametric needs finite, different min and max");
+        }
+        return {min: min, max: max};
+    }
+
+    // Parameter (0..1 over [min, max], linear outside) <-> virtual time in ms.
+    function parameterToTime(u) {
+        return virtualStart + virtualParametric.min + u * (virtualParametric.max - virtualParametric.min);
+    }
+
+    function timeToParameter(t) {
+        return (t - virtualStart - virtualParametric.min) / (virtualParametric.max - virtualParametric.min);
+    }
+
+    function virtualTimeResult() {
+        return virtualParametric ? timeToParameter(virtualNow) : virtualNow;
+    }
+
+    function dropVirtualFinished() {
+        for (const id in animations) if (animations.hasOwnProperty(id)) {
+            const a = animations[id];
+            if (a._virtualFinished) {
+                delete animations[id];
+                if (last === a) last = undefined;
+            }
+        }
+    }
+
+    /**
+     * Switches mina to virtual time. Animations, `mina.setTimeout`/`setInterval` timers and `mina.time()` then
+     * follow a clock that moves only when {@link mina.setTime} or {@link mina.advanceTime} is called. Use it to
+     * render frames at exact times (video export) or to drive a timeline from a control such as a scroll bar.
+     *
+     * Work already running continues without a jump. Calling it again while enabled keeps the clock and its
+     * start and applies `reversible` and `parametric` as given (an omitted option is turned off).
+     *
+     * With `parametric`, {@link mina.setTime} takes a parameter instead of milliseconds: 0 is `start + min`,
+     * 1 is `start + max`, and values outside 0..1 extrapolate linearly. Use it to map a control such as a
+     * scroll position onto a stretch of the timeline.
+     *
+     * Only work that goes through mina follows virtual time. Native `setTimeout`, `requestAnimationFrame`,
+     * CSS animations and media elements keep running on the real clock.
+     *
+     * @param {Object} [options]
+     * @param {number} [options.start=mina.time()] Virtual time to start at, in mina.time() units (ms).
+     * @param {boolean} [options.reversible=false] Keep finished animations registered so that seeking back
+     *        before their end shows them in progress again. Callbacks still fire only once.
+     * @param {{min: number, max: number}} [options.parametric] Timeline stretch, in ms from `start`, that the
+     *        parameter range 0..1 maps onto. `min` and `max` must differ; `max < min` runs the timeline backward.
+     * @returns {number} The current virtual time: a parameter with `parametric`, otherwise ms.
+     */
+    mina.enableVirtualTime = function (options) {
+        options = options || {};
+        const parametric = parseParametric(options.parametric);
+        if (virtualNow === null) {
+            if (requestID) {
+                cancelAnimFrame(requestID);
+                requestID = false;
+            }
+            const start = (options.start != null && isFinite(options.start)) ? +options.start : realTimer();
+            switchClock(start);
+            virtualStart = start;
+        } else if (virtualReversible && !options.reversible) {
+            dropVirtualFinished();
+        }
+        virtualReversible = !!options.reversible;
+        virtualParametric = parametric;
+        return virtualTimeResult();
+    };
+
+    /**
+     * Returns mina to the real clock. Running animations and pending timers continue from where virtual time
+     * left them. Finished animations kept for reversible seeking are dropped in their current state.
+     *
+     * @returns {void}
+     */
+    mina.disableVirtualTime = function () {
+        if (virtualNow === null) {
+            return;
+        }
+        dropVirtualFinished();
+        virtualReversible = false;
+        virtualParametric = null;
+        switchClock(null);
+        if (Object.keys(animations).length) {
+            frame();
+        }
+    };
+
+    /**
+     * @returns {boolean} Whether mina runs on virtual time.
+     */
+    mina.isVirtualTime = function () {
+        return virtualNow !== null;
+    };
+
+    /**
+     * Moves virtual time to `time` (forward or backward) and updates every animation for it. Moving forward
+     * fires the mina timers that fall due on the way, in time order. Moving backward rewinds running (and, in
+     * reversible mode, finished) animations; timers and callbacks that already fired are not undone.
+     *
+     * @param {number} time Target time in mina.time() units (ms), or the parameter when virtual time was
+     *        enabled with `parametric` (0..1 over [start + min, start + max], linear outside).
+     * @returns {number} The current virtual time, in the same units as `time`.
+     */
+    mina.setTime = function (time) {
+        requireVirtualTime("setTime");
+        time = +time;
+        if (!isFinite(time)) {
+            throw new Error("mina.setTime: time must be a finite number");
+        }
+        runVirtualTime(virtualParametric ? parameterToTime(time) : time);
+        return virtualTimeResult();
+    };
+
+    /**
+     * Moves virtual time by `ms` (negative values move it back), also in parametric mode. See {@link mina.setTime}.
+     *
+     * @param {number} ms
+     * @returns {number} The current virtual time, in the units {@link mina.setTime} takes.
+     */
+    mina.advanceTime = function (ms) {
+        requireVirtualTime("advanceTime");
+        runVirtualTime(virtualNow + (+ms || 0));
+        return virtualTimeResult();
+    };
+
+    /**
+     * Promises registered with {@link mina.holdVirtualTime} that have not settled yet.
+     * @type {Set<Promise>}
+     */
+    const virtualHolds = new Set();
+
+    /**
+     * Registers work that runs on the real clock (for example an effect pre-computation) so that a frame
+     * loop can wait for it with {@link mina.whenVirtualTimeSettled} before it renders the next frame.
+     * Outside virtual time it does nothing but return the promise.
+     *
+     * @param {Promise} promise Work to wait for. A rejection counts as settled. The hold attaches its own rejection
+     *     handler, so a rejection of `promise` is not reported as unhandled; the caller still sees it on `promise`.
+     * @returns {Promise} `promise`, unchanged.
+     */
+    mina.holdVirtualTime = function (promise) {
+        if (virtualNow === null || !promise || typeof promise.then !== "function") {
+            return promise;
+        }
+        virtualHolds.add(promise);
+        const done = function () {
+            virtualHolds.delete(promise);
+        };
+        promise.then(done, done);
+        return promise;
+    };
+
+    /**
+     * Resolves when every promise registered with {@link mina.holdVirtualTime} has settled (fulfilled or
+     * rejected), including ones registered while waiting. Resolves immediately when none is pending.
+     *
+     * @returns {Promise<void>}
+     */
+    mina.whenVirtualTimeSettled = async function () {
+        while (virtualHolds.size) {
+            await Promise.allSettled(Array.from(virtualHolds));
+        }
+    };
+
+    /**
+     * Tells whether virtual time has nothing left to do at the current time: virtual time is on, no mina
+     * timeout or interval is pending (a paused or cleared one is not), and no animation is unfinished.
+     * Finished animations kept for `reversible` seeking do not count; paused animations do.
+     *
+     * @returns {boolean}
+     */
+    mina.isVirtualTimeIdle = function () {
+        if (virtualNow === null) {
+            return false;
+        }
+        let idle = true;
+        const pending = function (entry) {
+            if (!entry.paused && !entry.cleared) {
+                idle = false;
+            }
+        };
+        managedTimeouts.forEach(pending);
+        managedIntervals.forEach(pending);
+        if (!idle) {
+            return false;
+        }
+        for (const id in animations) if (animations.hasOwnProperty(id)) {
+            if (!animations[id]._virtualFinished) {
+                return false;
+            }
+        }
+        return true;
+    };
 
     window.mina = mina;
     return mina;

@@ -7,6 +7,12 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
         const $ = Snap._.$;
         const has = "hasOwnProperty";
 
+        // The document or shadow root owning node, so id lookups work inside shadow DOM
+        function idLookupRoot(node) {
+            const root = node.getRootNode && node.getRootNode();
+            return (root && root.getElementById) ? root : node.ownerDocument;
+        }
+
         /**
          * Element class
          * Wraps an SVG element with Snap methods
@@ -360,7 +366,7 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
                     const elementId = href.substring(href.indexOf("#") + 1);
                     const target = Snap.elementFormId(elementId) ||
                         // this.paper.select("#" + elementId) ||
-                        wrap(this.node.ownerDocument.getElementById(elementId));
+                        wrap(idLookupRoot(this.node).getElementById(elementId));
                     if (target) {
                         this.use_target = target;
                         target._use_instances = target._use_instances || [];
@@ -694,6 +700,31 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
         };
 
         /**
+         * Returns the alphabetic baseline of the first line of a text element, regardless of its `dominant-baseline`.
+         *
+         * @function Snap.Element#getTextBaseline
+         * @param {Element} [relative_parent] Ancestor whose local coordinate system the result is expressed in. When
+         * omitted, the result is in the element's own parent coordinates (after its transform).
+         * @returns {number|null} The baseline y coordinate, or `null` if the element isn't text, is empty, or can't be
+         * measured.
+         */
+        elproto.getTextBaseline = function (relative_parent) {
+            if (this.type !== "text" && this.type !== "tspan") return null;
+            const point = Snap.measureTextBaseline(this);
+            if (!point) return null;
+
+            let matrix = this.getLocalMatrix();
+            if (relative_parent && this.isChildOf && this.isChildOf(relative_parent)) {
+                let p = this;
+                while ((p = p.parent()) && p !== relative_parent && p.type !== "svg") {
+                    matrix.multLeft(p.getLocalMatrix());
+                }
+            }
+            const y = matrix.y(point.x, point.y);
+            return Number.isFinite(y) ? y : null;
+        };
+
+        /**
          * Convenience wrapper around {@link Element#getBBox} that enforces approximate convex-hull evaluation.
          *
          * @function Snap.Element#getBBoxApprox
@@ -879,6 +910,37 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
             this._c_hull_bboxes = undefined;
             clearUseInstanceHulls(this);
             clearParentCHull(this, force_top === false);
+        }
+
+        function clearHiddenHullCache(el) {
+            if (el._c_hulls) el._c_hulls.hidden = undefined;
+            if (el._c_hull_bboxes) el._c_hull_bboxes.hidden = undefined;
+        }
+
+        /**
+         * Invalidates the cached skip_hidden hulls (getBBox({skip_hidden: true})) of the element's ancestors and
+         * of the `<use>` instances that reference them. Call when the element's display or visibility changes:
+         * its own geometry, and so the regular hull caches, are unaffected.
+         *
+         * @function Snap.Element#clearHiddenCHull
+         */
+        elproto.clearHiddenCHull = function () {
+            const seen = new Set();
+            const visit = function (el) {
+                let parent = el.parent();
+                while (parent && parent.type !== "svg" && !seen.has(parent.node)) {
+                    seen.add(parent.node);
+                    clearHiddenHullCache(parent);
+                    if (parent._use_instances) {
+                        parent._use_instances.forEach(function (instance) {
+                            clearHiddenHullCache(instance);
+                            visit(instance);
+                        });
+                    }
+                    parent = parent.parent();
+                }
+            };
+            visit(this);
         }
 
         elproto._detachUseTarget = function () {
@@ -1894,7 +1956,8 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
          * @returns {boolean} True when at least one meaningful child exists.
          */
         elproto.hasChildren = function () {
-            if (this.type !== "g" || this.type !== "svg" || this.type !== "clipPath") {
+            // D42: was joined with ||, which is always true, so this always returned false
+            if (this.type !== "g" && this.type !== "svg" && this.type !== "clipPath") {
                 return false;
             }
             const children = this.children();
@@ -2191,7 +2254,7 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
                     if (href) {
                         const elementId = href.substring(href.indexOf("#") + 1);
                         this.use_target = Snap.elementFormId(elementId) ||
-                            wrap(this.node.ownerDocument.getElementById(elementId));
+                            wrap(idLookupRoot(this.node).getElementById(elementId));
                         if (!this.use_target) {
                             console.log("Cannot fine use");
                         }
@@ -2200,17 +2263,19 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
                     }
                 }
                 let clone;
-                if (this.use_target.type === "symbol") {
-                    clone = this.paper.g();
-                    clone.add(this.getChildren());
-                } else {
-                    clone = this.use_target.clone();
+                if (this.use_target) {
+                    if (this.use_target.type === "symbol") {
+                        clone = this.paper.g();
+                        clone.add(this.getChildren());
+                    } else {
+                        clone = this.use_target.clone();
+                    }
+                    this.after(clone);
+                    clone.removeUses();
+                    clone.addTransform(matrix);
+                    clone.attr("id", this.getId());
                 }
 
-                this.after(clone);
-                clone.removeUses();
-                clone.addTransform(matrix);
-                clone.attr("id", this.getId());
                 this.remove();
             }
         };
@@ -2387,9 +2452,18 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
          */
         elproto.innerSVG = toString();
 
+        // D39: text and attribute values must be escaped, or the markup is not well-formed XML
+        // (an image or DOMParser rejects it). Same output as before for values without & < > ".
+        const escapeText = function (str) {
+            return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        };
+
         function toString(type) {
             return function () {
-                let res = type ? "<" + this.type : "";
+                // this.type is lower-cased; XML tag names are case-sensitive, so <linearGradient>, <feGaussianBlur>
+                // etc. must keep their case or a standalone copy (getBitmap, svgEncapsulate) drops them.
+                const tag = this.node.localName || this.type;
+                let res = type ? "<" + tag : "";
                 const attr = this.node.attributes,
                     chld = this.node.childNodes;
 
@@ -2402,21 +2476,25 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
                 if (type) {
                     let quote_rep;
                     for (var i = 0, ii = attr.length; i < ii; ++i) {
-                        quote_rep = (attr[i].name === "style") ? "'" : "\\\"";
+                        // style keeps its quotes as ' (CSS); elsewhere " becomes &quot; (was \", not XML)
+                        quote_rep = (attr[i].name === "style") ? "'" : "&quot;";
                         res += " " + attr[i].name + "=\"" +
-                            attr[i].value.replace(/"/g, quote_rep) + "\"";
+                            attr[i].value.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+                                .replace(/"/g, quote_rep) + "\"";
                     }
                 }
                 if (chld.length) {
                     type && (res += ">");
                     for (i = 0, ii = chld.length; i < ii; ++i) {
                         if (chld[i].nodeType == 3) {
-                            res += chld[i].nodeValue;
+                            res += escapeText(chld[i].nodeValue);
+                        } else if (chld[i].nodeType == 4) { // CDATA (e.g. <style>) was dropped
+                            res += "<![CDATA[" + chld[i].nodeValue.split("]]>").join("]]]]><![CDATA[>") + "]]>";
                         } else if (chld[i].nodeType == 1) {
                             res += wrap(chld[i]).toString();
                         }
                     }
-                    type && (res += "</" + this.type + ">");
+                    type && (res += "</" + tag + ">");
                 } else {
                     type && (res += "/>");
                 }

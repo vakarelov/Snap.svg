@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// build: 2026-10-08
+// build: 2026-12-02
 
 // Copyright (c) 2017 Adobe Systems Incorporated. All rights reserved.
 //
@@ -576,6 +576,20 @@
 
         events = event_groups[group];
         if (eve.hasOwnProperty("_events")) eve._events = events.n;
+    };
+
+    /**
+     * eve.removeGroup @method
+     *
+     * Discards an event group and all of its handlers, e.g. when the gui owning it is destroyed.
+     * If the group is active, the default group becomes active.
+     *
+     * @param {string} group - name of the event group
+     */
+    eve.removeGroup = function (group) {
+        if (!group || group === "default" || !event_groups.hasOwnProperty(group)) return;
+        if (events === event_groups[group]) eve.setGroup();
+        delete event_groups[group];
     };
 
     /**
@@ -1174,6 +1188,14 @@
     let isGlobalPaused = false;
     const pausedAnimations = new Map();
     let timerOverridesInstalled = false;
+    // Virtual time: null while mina runs on the real clock, otherwise the current virtual time in ms.
+    let virtualNow = null;
+    let virtualReversible = false;
+    let virtualRunning = false;
+    let virtualStart = 0;        // virtual time at which virtual time was enabled
+    let virtualParametric = null; // {min, max} in ms from virtualStart, or null for plain ms
+    const VIRTUAL_STEP_LIMIT = 100000;
+    const VIRTUAL_MIN_INTERVAL = 1;
 
     /**
      * @typedef {(number|number[])} AnimationValue
@@ -1205,6 +1227,10 @@
      * @returns {void}
      */
     function frame(timeStamp) {
+        // Virtual time: frames are stepped by mina.setTime / mina.advanceTime, not by requestAnimationFrame.
+        if (virtualNow !== null) {
+            return;
+        }
         // Manual invokation?
         if (!timeStamp) {
             // Frame loop stopped?
@@ -1260,6 +1286,65 @@
     }
 
     /**
+     * Updates every registered animation for the current virtual time.
+     *
+     * Animations that have not started yet are applied first (latest start first), then the started ones in
+     * start order. When several animations drive the same value, the most recently started one wins, and
+     * before any has started, the next one to start sets its start value. This makes seeking backward show
+     * the state the timeline had at that time.
+     *
+     * Finish callbacks and the `snap.mina.finish` event fire once. In reversible mode finished animations stay
+     * registered, so seeking back before their end shows them in progress again.
+     *
+     * @returns {void}
+     */
+    function virtualFrame() {
+        const list = [];
+        for (const id in animations) if (animations.hasOwnProperty(id)) {
+            const a = animations[id];
+            list.push({a: a, pending: a.get() < a.b});
+        }
+        list.sort(function (x, y) {
+            if (x.pending !== y.pending) {
+                return x.pending ? -1 : 1;
+            }
+            return x.pending ? y.a.b - x.a.b : x.a.b - y.a.b;
+        });
+        list.forEach(function (item) {
+            const a = item.a;
+            if (animations[a.id] !== a) {
+                return; // stopped by a callback during this step
+            }
+            const d = a.dur / a.spd;
+            let s = d > 0 ? (a.get() - a.b) / d : 1;
+            if (s < 0) {
+                s = 0;
+            }
+            if (s < 1 - 1e-9) { // tolerance: the clock stops exactly at b + d, which can round to just under 1
+                a.s = s;
+                a.update(false);
+                return;
+            }
+            a.s = 1;
+            if (!a._virtualFinished) {
+                a._virtualFinished = true;
+                if (!virtualReversible) {
+                    delete animations[a.id];
+                    if (last === a) last = undefined;
+                }
+                createTimeoutEntry(function () {
+                    eve(["snap", "mina", "finish", a.id], a);
+                }, 0, [], false);
+                if (a._finish) {
+                    a._finish.forEach((f) => f(a));
+                    a._finish = undefined;
+                }
+            }
+            a.update(true);
+        });
+    }
+
+    /**
      * Generates a unique animation identifier.
      *
      * @returns {string}
@@ -1294,9 +1379,18 @@
     }
 
 
-    const timer = Date.now || function () {
+    const realTimer = Date.now || function () {
         return +new Date;
     };
+
+    /**
+     * The mina clock: real time, or the virtual time while virtual time is enabled.
+     *
+     * @returns {number}
+     */
+    function timer() {
+        return virtualNow === null ? realTimer() : virtualNow;
+    }
 
     const TIMEOUT_PREFIX = "mina-t-";
     const INTERVAL_PREFIX = "mina-i-";
@@ -1372,6 +1466,10 @@
     function armTimeout(entry, wait) {
         entry.remaining = Math.max(0, wait || 0);
         entry.start = timer();
+        if (virtualNow !== null) {
+            entry.paused = false;
+            return; // fired by mina.setTime / mina.advanceTime
+        }
         entry.nativeHandle = nativeSetTimeout(function () {
             runManagedTimeout(entry.id, "native");
         }, entry.remaining);
@@ -1470,6 +1568,11 @@
     function armInterval(entry, wait) {
         entry.remaining = Math.max(0, wait || 0);
         entry.start = timer();
+        if (virtualNow !== null) {
+            entry.remaining = Math.max(VIRTUAL_MIN_INTERVAL, entry.remaining);
+            entry.paused = false;
+            return; // fired by mina.setTime / mina.advanceTime
+        }
         entry.nativeHandle = nativeSetTimeout(function () {
             runManagedInterval(entry.id);
         }, entry.remaining);
@@ -1502,8 +1605,8 @@
         if (!entry || entry.cleared || entry.paused) {
             return;
         }
-        if (entry.nativeHandle != null) {
-            nativeClearTimeout(entry.nativeHandle);
+        if (entry.nativeHandle != null || virtualNow !== null) {
+            if (entry.nativeHandle != null) nativeClearTimeout(entry.nativeHandle);
             const elapsed = entry.start != null ? (timer() - entry.start) : 0;
             entry.remaining = Math.max(0, entry.remaining - elapsed);
         } else {
@@ -3686,6 +3789,14 @@
         clearTimeout: true,
         clearInterval: true,
         trakSkippedFrames: true,
+        enableVirtualTime: true,
+        disableVirtualTime: true,
+        isVirtualTime: true,
+        holdVirtualTime: true,
+        whenVirtualTimeSettled: true,
+        isVirtualTimeIdle: true,
+        setTime: true,
+        advanceTime: true,
         cubic_bezier: true,
         getLast: true
     };
@@ -3740,13 +3851,13 @@
      * @returns {void}
      */
     mina.setSpeed = function (speed, skip) {
-        if (speed) {
-            global_speed = speed;
+        if (speed > 0) {
+            global_speed = +speed;
         } else {
             global_speed = 1;
         }
         Object.values(animations).forEach(function (anim) {
-            anim.speed(speed);
+            anim.speed(global_speed);
         });
         if (skip) this.setSkip(skip);
     };
@@ -3934,6 +4045,17 @@
     };
 
     /**
+     * Converts a delay in timeline milliseconds into clock milliseconds under the global speed.
+     * Speed 2 halves the wait, matching animations, which run `dur / speed` long.
+     *
+     * @param {number} delay
+     * @returns {number}
+     */
+    function scaledDelay(delay) {
+        return Math.max(0, (+delay || 0) / global_speed);
+    }
+
+    /**
      * Schedules a timeout that respects the global mina speed multiplier.
      *
      * @param {Function} callback Handler to invoke.
@@ -3942,7 +4064,7 @@
      * @returns {number}
      */
     mina.setTimeout = function (callback, deley, ...args) {
-        const delay = Math.max(0, (+deley || 0) * global_speed);
+        const delay = scaledDelay(deley);
         return createTimeoutEntry(callback, delay, args, false);
     }
 
@@ -3956,7 +4078,7 @@
      * @returns {number}
      */
     mina.setTimeoutAmin = function (callback, deley, ...args) {
-        const delay = Math.max(0, (+deley || 0) * global_speed);
+        const delay = scaledDelay(deley);
         return createTimeoutEntry(callback, delay, args, true);
     }
 
@@ -3969,7 +4091,7 @@
      * @returns {number|void}
      */
     mina.setTimeoutNow = function (callback, deley, ...args) {
-        const delay = Math.max(0, (+deley || 0) * global_speed);
+        const delay = scaledDelay(deley);
         return delay ? createTimeoutEntry(callback, delay, args) : callback(...args);
     }
 
@@ -3982,7 +4104,7 @@
      * @returns {number}
      */
     mina.setInterval = function (callback, interval, ...args) {
-        const duration = Math.max(0, (+interval || 0) * global_speed);
+        const duration = scaledDelay(interval);
         return createIntervalEntry(callback, duration, args);
     };
 
@@ -4037,6 +4159,349 @@
         }
         return last;
     }
+
+    /**
+     * Moves mina from one clock to the other (or to another virtual start time) without a jump:
+     * running animations and timers keep their progress.
+     *
+     * @param {number|null} newVirtualNow Virtual time to switch to, or `null` for the real clock.
+     * @returns {void}
+     */
+    function switchClock(newVirtualNow) {
+        const running = [];
+        managedTimeouts.forEach(function (entry) {
+            if (!entry.paused && !entry.cleared) {
+                pauseManagedTimeout(entry);
+                running.push(entry);
+            }
+        });
+        managedIntervals.forEach(function (entry) {
+            if (!entry.paused && !entry.cleared) {
+                pauseManagedInterval(entry);
+                running.push(entry);
+            }
+        });
+        const from = timer();
+        const to = newVirtualNow === null ? realTimer() : newVirtualNow;
+        const shift = to - from;
+        for (const id in animations) if (animations.hasOwnProperty(id)) {
+            const a = animations[id];
+            if (shift && a.get === timer) {
+                a.b += shift;
+            }
+        }
+        virtualNow = newVirtualNow;
+        running.forEach(function (entry) {
+            if (managedTimeouts.get(entry.id) === entry) {
+                resumeManagedTimeout(entry);
+            } else if (managedIntervals.get(entry.id) === entry) {
+                resumeManagedInterval(entry);
+            }
+        });
+    }
+
+    /**
+     * Finds the managed timer that is due first, at or before `limit`.
+     *
+     * @param {number} limit
+     * @returns {{entry: Object, interval: boolean, due: number}|null}
+     */
+    function nextVirtualEntry(limit) {
+        let next = null;
+        const check = function (interval) {
+            return function (entry) {
+                if (entry.paused || entry.cleared) {
+                    return;
+                }
+                const due = entry.start + entry.remaining;
+                if (due <= limit && (!next || due < next.due)) {
+                    next = {entry: entry, interval: interval, due: due};
+                }
+            };
+        };
+        managedTimeouts.forEach(check(false));
+        managedIntervals.forEach(check(true));
+        return next;
+    }
+
+    /**
+     * Finds the earliest end time, after the current virtual time and at or before `limit`, of an animation
+     * that runs on the mina clock and has not finished yet.
+     *
+     * @param {number} limit
+     * @returns {number|null}
+     */
+    function nextAnimationEnd(limit) {
+        let next = null;
+        for (const id in animations) if (animations.hasOwnProperty(id)) {
+            const a = animations[id];
+            if (a._virtualFinished || a.get !== timer) {
+                continue;
+            }
+            const end = a.b + a.dur / a.spd;
+            if (end > virtualNow && end <= limit && (next === null || end < next)) {
+                next = end;
+            }
+        }
+        return next;
+    }
+
+    /**
+     * Moves the virtual clock to `target`. The clock stops at every timer due time and animation end on the
+     * way, in time order, with the animations updated to that time, so work started by a timer or a finish
+     * callback begins when it should.
+     *
+     * @param {number} target
+     * @returns {void}
+     */
+    function runVirtualTime(target) {
+        if (virtualRunning) {
+            console.warn("[mina] setTime called from a timer or animation callback; ignored", target);
+            return;
+        }
+        virtualRunning = true;
+        try {
+            let steps = 0;
+            for (;;) {
+                const next = nextVirtualEntry(target);
+                const animationEnd = nextAnimationEnd(target);
+                if (animationEnd !== null && (!next || animationEnd <= next.due)) {
+                    virtualNow = animationEnd;
+                    virtualFrame();
+                } else if (next) {
+                    if (next.due > virtualNow) {
+                        virtualNow = next.due;
+                        virtualFrame();
+                    }
+                    if (next.interval) {
+                        runManagedInterval(next.entry.id);
+                    } else {
+                        runManagedTimeout(next.entry.id, "virtual");
+                    }
+                } else if (virtualNow !== target) {
+                    virtualNow = target;
+                    virtualFrame();
+                } else {
+                    break;
+                }
+                if (++steps > VIRTUAL_STEP_LIMIT) {
+                    console.warn("[mina] virtual time: too many timer callbacks before", target);
+                    break;
+                }
+            }
+        } finally {
+            virtualRunning = false;
+        }
+    }
+
+    function requireVirtualTime(name) {
+        if (virtualNow === null) {
+            throw new Error("mina." + name + ": virtual time is not enabled (call mina.enableVirtualTime first)");
+        }
+    }
+
+    function parseParametric(parametric) {
+        if (parametric == null || parametric === false) {
+            return null;
+        }
+        const min = +parametric.min;
+        const max = +parametric.max;
+        if (!isFinite(min) || !isFinite(max) || min === max) {
+            throw new Error("mina.enableVirtualTime: parametric needs finite, different min and max");
+        }
+        return {min: min, max: max};
+    }
+
+    // Parameter (0..1 over [min, max], linear outside) <-> virtual time in ms.
+    function parameterToTime(u) {
+        return virtualStart + virtualParametric.min + u * (virtualParametric.max - virtualParametric.min);
+    }
+
+    function timeToParameter(t) {
+        return (t - virtualStart - virtualParametric.min) / (virtualParametric.max - virtualParametric.min);
+    }
+
+    function virtualTimeResult() {
+        return virtualParametric ? timeToParameter(virtualNow) : virtualNow;
+    }
+
+    function dropVirtualFinished() {
+        for (const id in animations) if (animations.hasOwnProperty(id)) {
+            const a = animations[id];
+            if (a._virtualFinished) {
+                delete animations[id];
+                if (last === a) last = undefined;
+            }
+        }
+    }
+
+    /**
+     * Switches mina to virtual time. Animations, `mina.setTimeout`/`setInterval` timers and `mina.time()` then
+     * follow a clock that moves only when {@link mina.setTime} or {@link mina.advanceTime} is called. Use it to
+     * render frames at exact times (video export) or to drive a timeline from a control such as a scroll bar.
+     *
+     * Work already running continues without a jump. Calling it again while enabled keeps the clock and its
+     * start and applies `reversible` and `parametric` as given (an omitted option is turned off).
+     *
+     * With `parametric`, {@link mina.setTime} takes a parameter instead of milliseconds: 0 is `start + min`,
+     * 1 is `start + max`, and values outside 0..1 extrapolate linearly. Use it to map a control such as a
+     * scroll position onto a stretch of the timeline.
+     *
+     * Only work that goes through mina follows virtual time. Native `setTimeout`, `requestAnimationFrame`,
+     * CSS animations and media elements keep running on the real clock.
+     *
+     * @param {Object} [options]
+     * @param {number} [options.start=mina.time()] Virtual time to start at, in mina.time() units (ms).
+     * @param {boolean} [options.reversible=false] Keep finished animations registered so that seeking back
+     *        before their end shows them in progress again. Callbacks still fire only once.
+     * @param {{min: number, max: number}} [options.parametric] Timeline stretch, in ms from `start`, that the
+     *        parameter range 0..1 maps onto. `min` and `max` must differ; `max < min` runs the timeline backward.
+     * @returns {number} The current virtual time: a parameter with `parametric`, otherwise ms.
+     */
+    mina.enableVirtualTime = function (options) {
+        options = options || {};
+        const parametric = parseParametric(options.parametric);
+        if (virtualNow === null) {
+            if (requestID) {
+                cancelAnimFrame(requestID);
+                requestID = false;
+            }
+            const start = (options.start != null && isFinite(options.start)) ? +options.start : realTimer();
+            switchClock(start);
+            virtualStart = start;
+        } else if (virtualReversible && !options.reversible) {
+            dropVirtualFinished();
+        }
+        virtualReversible = !!options.reversible;
+        virtualParametric = parametric;
+        return virtualTimeResult();
+    };
+
+    /**
+     * Returns mina to the real clock. Running animations and pending timers continue from where virtual time
+     * left them. Finished animations kept for reversible seeking are dropped in their current state.
+     *
+     * @returns {void}
+     */
+    mina.disableVirtualTime = function () {
+        if (virtualNow === null) {
+            return;
+        }
+        dropVirtualFinished();
+        virtualReversible = false;
+        virtualParametric = null;
+        switchClock(null);
+        if (Object.keys(animations).length) {
+            frame();
+        }
+    };
+
+    /**
+     * @returns {boolean} Whether mina runs on virtual time.
+     */
+    mina.isVirtualTime = function () {
+        return virtualNow !== null;
+    };
+
+    /**
+     * Moves virtual time to `time` (forward or backward) and updates every animation for it. Moving forward
+     * fires the mina timers that fall due on the way, in time order. Moving backward rewinds running (and, in
+     * reversible mode, finished) animations; timers and callbacks that already fired are not undone.
+     *
+     * @param {number} time Target time in mina.time() units (ms), or the parameter when virtual time was
+     *        enabled with `parametric` (0..1 over [start + min, start + max], linear outside).
+     * @returns {number} The current virtual time, in the same units as `time`.
+     */
+    mina.setTime = function (time) {
+        requireVirtualTime("setTime");
+        time = +time;
+        if (!isFinite(time)) {
+            throw new Error("mina.setTime: time must be a finite number");
+        }
+        runVirtualTime(virtualParametric ? parameterToTime(time) : time);
+        return virtualTimeResult();
+    };
+
+    /**
+     * Moves virtual time by `ms` (negative values move it back), also in parametric mode. See {@link mina.setTime}.
+     *
+     * @param {number} ms
+     * @returns {number} The current virtual time, in the units {@link mina.setTime} takes.
+     */
+    mina.advanceTime = function (ms) {
+        requireVirtualTime("advanceTime");
+        runVirtualTime(virtualNow + (+ms || 0));
+        return virtualTimeResult();
+    };
+
+    /**
+     * Promises registered with {@link mina.holdVirtualTime} that have not settled yet.
+     * @type {Set<Promise>}
+     */
+    const virtualHolds = new Set();
+
+    /**
+     * Registers work that runs on the real clock (for example an effect pre-computation) so that a frame
+     * loop can wait for it with {@link mina.whenVirtualTimeSettled} before it renders the next frame.
+     * Outside virtual time it does nothing but return the promise.
+     *
+     * @param {Promise} promise Work to wait for. A rejection counts as settled. The hold attaches its own rejection
+     *     handler, so a rejection of `promise` is not reported as unhandled; the caller still sees it on `promise`.
+     * @returns {Promise} `promise`, unchanged.
+     */
+    mina.holdVirtualTime = function (promise) {
+        if (virtualNow === null || !promise || typeof promise.then !== "function") {
+            return promise;
+        }
+        virtualHolds.add(promise);
+        const done = function () {
+            virtualHolds.delete(promise);
+        };
+        promise.then(done, done);
+        return promise;
+    };
+
+    /**
+     * Resolves when every promise registered with {@link mina.holdVirtualTime} has settled (fulfilled or
+     * rejected), including ones registered while waiting. Resolves immediately when none is pending.
+     *
+     * @returns {Promise<void>}
+     */
+    mina.whenVirtualTimeSettled = async function () {
+        while (virtualHolds.size) {
+            await Promise.allSettled(Array.from(virtualHolds));
+        }
+    };
+
+    /**
+     * Tells whether virtual time has nothing left to do at the current time: virtual time is on, no mina
+     * timeout or interval is pending (a paused or cleared one is not), and no animation is unfinished.
+     * Finished animations kept for `reversible` seeking do not count; paused animations do.
+     *
+     * @returns {boolean}
+     */
+    mina.isVirtualTimeIdle = function () {
+        if (virtualNow === null) {
+            return false;
+        }
+        let idle = true;
+        const pending = function (entry) {
+            if (!entry.paused && !entry.cleared) {
+                idle = false;
+            }
+        };
+        managedTimeouts.forEach(pending);
+        managedIntervals.forEach(pending);
+        if (!idle) {
+            return false;
+        }
+        for (const id in animations) if (animations.hasOwnProperty(id)) {
+            if (!animations[id]._virtualFinished) {
+                return false;
+            }
+        }
+        return true;
+    };
 
     window.mina = mina;
     return mina;
@@ -6104,22 +6569,92 @@
 
 
         //MeasureText
-        Snap.measureTextClientRect = function (text_el) {
-            if (!Snap._.measureSVG) {
-                Snap._.measureSVG = Snap(100, 100).attr("style", "position:absolute;left:-9999px;top:-9999px; pointer-events:none");
+        // Appends a laid-out copy of the text (without its own transform) to the hidden measuring SVG.
+        function appendTextMeasureClone(text_el, extra_props) {
+            let measure = Snap._.measureSVG;
+            // The cached SVG may have been detached (e.g. body cleared), which makes every rect 0.
+            if (!measure || !measure.node.isConnected) {
+                measure && measure.node.remove();
+                measure = Snap._.measureSVG = Snap(100, 100).attr("style", "position:absolute;left:-9999px;top:-9999px;visibility:hidden;pointer-events:none");
             }
-            let temp_clone = text_el.node.cloneNode(true);
+            const temp_clone = text_el.node.cloneNode(true);
             temp_clone.removeAttribute("transform");
-            Snap._.measureSVG.node.appendChild(temp_clone);
-            const rect = temp_clone.getBoundingClientRect();
-            const parent_rect = Snap._.measureSVG.node.getBoundingClientRect();
-            temp_clone.remove();
-            return {
-                left: rect.left - parent_rect.left, top: rect.top - parent_rect.top,
-                width: rect.width, height: rect.height
-            };
-
+            // Carry over the font so the clone lays out like the original outside its CSS context.
+            try {
+                const cs = Snap.window().getComputedStyle(text_el.node);
+                ["font-family", "font-size", "font-weight", "font-style", "letter-spacing"]
+                    .concat(extra_props || []).forEach(function (p) {
+                    cs.getPropertyValue(p) && temp_clone.style.setProperty(p, cs.getPropertyValue(p));
+                });
+            } catch (e) {
+            }
+            // getBBox ignores paint, but force a normal appearance anyway.
+            temp_clone.style.setProperty("fill", "#000");
+            temp_clone.style.setProperty("stroke", "none");
+            temp_clone.style.setProperty("opacity", "1");
+            temp_clone.style.setProperty("visibility", "visible");
+            temp_clone.style.setProperty("display", "inline");
+            measure.node.appendChild(temp_clone);
+            return temp_clone;
         }
+
+        Snap.measureTextClientRect = function (text_el) {
+            const temp_clone = appendTextMeasureClone(text_el);
+            let box;
+            try {
+                box = temp_clone.getBBox();
+            } finally {
+                temp_clone.remove();
+            }
+            return {left: box.x, top: box.y, width: box.width, height: box.height};
+        }
+
+        /**
+         * Measures the alphabetic baseline of the first line of a text element, independently of its
+         * `dominant-baseline`. The line is laid out twice in the hidden measuring SVG: as is, and with an alphabetic
+         * baseline anchored at y = 0. The difference between the two boxes is the baseline position.
+         *
+         * @function Snap.measureTextBaseline
+         * @param {Element} text_el A text or tspan element.
+         * @returns {{x: number, y: number}|null} Baseline point in the element's local coordinates (before its own
+         * transform), or null when the text is empty or can't be measured.
+         */
+        Snap.measureTextBaseline = function (text_el) {
+            if (!text_el || !text_el.node) return null;
+            const line = appendTextMeasureClone(text_el, ["dominant-baseline"]);
+            let probe;
+            try {
+                // Keep only the first line (the first element child, when the text is split into lines).
+                const first_child = line.firstElementChild;
+                if (first_child) {
+                    Array.from(line.childNodes).forEach(function (n) {
+                        if (n !== first_child) n.remove();
+                    });
+                }
+
+                probe = line.cloneNode(true);
+                const probe_nodes = [probe].concat(Array.from(probe.querySelectorAll("*")));
+                probe_nodes.forEach(function (n) {
+                    ["x", "y", "dx", "dy"].forEach(function (a) {
+                        n.removeAttribute(a);
+                    });
+                    n.style && n.style.setProperty("dominant-baseline", "alphabetic");
+                    n.setAttribute("dominant-baseline", "alphabetic");
+                });
+                line.parentNode.appendChild(probe);
+
+                const line_box = line.getBBox();
+                const probe_box = probe.getBBox();
+                if (!line_box.width || !probe_box.height) return null;
+                const y = line_box.y - probe_box.y;
+                return Number.isFinite(y) ? {x: line_box.x, y: y} : null;
+            } catch (e) {
+                return null;
+            } finally {
+                line.remove();
+                probe && probe.remove();
+            }
+        };
 
         // Note: Paper.prototype.el method is now defined in paper-class.js
         // Note: Element.prototype.children and toJSON methods (and jsonFiller helper) are now defined in element-class.js
@@ -6169,6 +6704,8 @@
                 } else {
                     this.node.style[style] = value;
                 }
+                //hiding/showing changes what ancestors' skip_hidden bboxes include
+                if ((css === "display" || css === "visibility") && this.clearHiddenCHull) this.clearHiddenCHull();
             } else if (css === "transform" && !(is(this.node, "SVGElement"))) {
                 this.node.style[style] = value;
             } else {
@@ -6730,6 +7267,12 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
         const $ = Snap._.$;
         const has = "hasOwnProperty";
 
+        // The document or shadow root owning node, so id lookups work inside shadow DOM
+        function idLookupRoot(node) {
+            const root = node.getRootNode && node.getRootNode();
+            return (root && root.getElementById) ? root : node.ownerDocument;
+        }
+
         /**
          * Element class
          * Wraps an SVG element with Snap methods
@@ -7083,7 +7626,7 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
                     const elementId = href.substring(href.indexOf("#") + 1);
                     const target = Snap.elementFormId(elementId) ||
                         // this.paper.select("#" + elementId) ||
-                        wrap(this.node.ownerDocument.getElementById(elementId));
+                        wrap(idLookupRoot(this.node).getElementById(elementId));
                     if (target) {
                         this.use_target = target;
                         target._use_instances = target._use_instances || [];
@@ -7345,7 +7888,8 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
                     try {
                         let box;
                         if (matrix && !matrix.isIdentity()) {
-                            const t = el.attr("transform");
+                            // attr("transform") returns a transform object; keep the attribute string to restore it.
+                            const t = el.node.getAttribute("transform") || "";
                             el.addTransform(matrix);
                             box = el.node.getBBox();
                             el.attr("transform", t);
@@ -7413,6 +7957,31 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
                 // Firefox doesn’t give you bbox of hidden element
                 return Snap.box();
             }
+        };
+
+        /**
+         * Returns the alphabetic baseline of the first line of a text element, regardless of its `dominant-baseline`.
+         *
+         * @function Snap.Element#getTextBaseline
+         * @param {Element} [relative_parent] Ancestor whose local coordinate system the result is expressed in. When
+         * omitted, the result is in the element's own parent coordinates (after its transform).
+         * @returns {number|null} The baseline y coordinate, or `null` if the element isn't text, is empty, or can't be
+         * measured.
+         */
+        elproto.getTextBaseline = function (relative_parent) {
+            if (this.type !== "text" && this.type !== "tspan") return null;
+            const point = Snap.measureTextBaseline(this);
+            if (!point) return null;
+
+            let matrix = this.getLocalMatrix();
+            if (relative_parent && this.isChildOf && this.isChildOf(relative_parent)) {
+                let p = this;
+                while ((p = p.parent()) && p !== relative_parent && p.type !== "svg") {
+                    matrix.multLeft(p.getLocalMatrix());
+                }
+            }
+            const y = matrix.y(point.x, point.y);
+            return Number.isFinite(y) ? y : null;
         };
 
         /**
@@ -7601,6 +8170,37 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
             this._c_hull_bboxes = undefined;
             clearUseInstanceHulls(this);
             clearParentCHull(this, force_top === false);
+        }
+
+        function clearHiddenHullCache(el) {
+            if (el._c_hulls) el._c_hulls.hidden = undefined;
+            if (el._c_hull_bboxes) el._c_hull_bboxes.hidden = undefined;
+        }
+
+        /**
+         * Invalidates the cached skip_hidden hulls (getBBox({skip_hidden: true})) of the element's ancestors and
+         * of the `<use>` instances that reference them. Call when the element's display or visibility changes:
+         * its own geometry, and so the regular hull caches, are unaffected.
+         *
+         * @function Snap.Element#clearHiddenCHull
+         */
+        elproto.clearHiddenCHull = function () {
+            const seen = new Set();
+            const visit = function (el) {
+                let parent = el.parent();
+                while (parent && parent.type !== "svg" && !seen.has(parent.node)) {
+                    seen.add(parent.node);
+                    clearHiddenHullCache(parent);
+                    if (parent._use_instances) {
+                        parent._use_instances.forEach(function (instance) {
+                            clearHiddenHullCache(instance);
+                            visit(instance);
+                        });
+                    }
+                    parent = parent.parent();
+                }
+            };
+            visit(this);
         }
 
         elproto._detachUseTarget = function () {
@@ -8616,7 +9216,8 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
          * @returns {boolean} True when at least one meaningful child exists.
          */
         elproto.hasChildren = function () {
-            if (this.type !== "g" || this.type !== "svg" || this.type !== "clipPath") {
+            // D42: was joined with ||, which is always true, so this always returned false
+            if (this.type !== "g" && this.type !== "svg" && this.type !== "clipPath") {
                 return false;
             }
             const children = this.children();
@@ -8913,7 +9514,7 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
                     if (href) {
                         const elementId = href.substring(href.indexOf("#") + 1);
                         this.use_target = Snap.elementFormId(elementId) ||
-                            wrap(this.node.ownerDocument.getElementById(elementId));
+                            wrap(idLookupRoot(this.node).getElementById(elementId));
                         if (!this.use_target) {
                             console.log("Cannot fine use");
                         }
@@ -8922,17 +9523,19 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
                     }
                 }
                 let clone;
-                if (this.use_target.type === "symbol") {
-                    clone = this.paper.g();
-                    clone.add(this.getChildren());
-                } else {
-                    clone = this.use_target.clone();
+                if (this.use_target) {
+                    if (this.use_target.type === "symbol") {
+                        clone = this.paper.g();
+                        clone.add(this.getChildren());
+                    } else {
+                        clone = this.use_target.clone();
+                    }
+                    this.after(clone);
+                    clone.removeUses();
+                    clone.addTransform(matrix);
+                    clone.attr("id", this.getId());
                 }
 
-                this.after(clone);
-                clone.removeUses();
-                clone.addTransform(matrix);
-                clone.attr("id", this.getId());
                 this.remove();
             }
         };
@@ -9109,9 +9712,18 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
          */
         elproto.innerSVG = toString();
 
+        // D39: text and attribute values must be escaped, or the markup is not well-formed XML
+        // (an image or DOMParser rejects it). Same output as before for values without & < > ".
+        const escapeText = function (str) {
+            return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        };
+
         function toString(type) {
             return function () {
-                let res = type ? "<" + this.type : "";
+                // this.type is lower-cased; XML tag names are case-sensitive, so <linearGradient>, <feGaussianBlur>
+                // etc. must keep their case or a standalone copy (getBitmap, svgEncapsulate) drops them.
+                const tag = this.node.localName || this.type;
+                let res = type ? "<" + tag : "";
                 const attr = this.node.attributes,
                     chld = this.node.childNodes;
 
@@ -9124,21 +9736,25 @@ Snap.plugin(function (Snap, _future_me_, Paper, glob, Fragment, eve) {
                 if (type) {
                     let quote_rep;
                     for (var i = 0, ii = attr.length; i < ii; ++i) {
-                        quote_rep = (attr[i].name === "style") ? "'" : "\\\"";
+                        // style keeps its quotes as ' (CSS); elsewhere " becomes &quot; (was \", not XML)
+                        quote_rep = (attr[i].name === "style") ? "'" : "&quot;";
                         res += " " + attr[i].name + "=\"" +
-                            attr[i].value.replace(/"/g, quote_rep) + "\"";
+                            attr[i].value.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+                                .replace(/"/g, quote_rep) + "\"";
                     }
                 }
                 if (chld.length) {
                     type && (res += ">");
                     for (i = 0, ii = chld.length; i < ii; ++i) {
                         if (chld[i].nodeType == 3) {
-                            res += chld[i].nodeValue;
+                            res += escapeText(chld[i].nodeValue);
+                        } else if (chld[i].nodeType == 4) { // CDATA (e.g. <style>) was dropped
+                            res += "<![CDATA[" + chld[i].nodeValue.split("]]>").join("]]]]><![CDATA[>") + "]]>";
                         } else if (chld[i].nodeType == 1) {
                             res += wrap(chld[i]).toString();
                         }
                     }
-                    type && (res += "</" + this.type + ">");
+                    type && (res += "</" + tag + ">");
                 } else {
                     type && (res += "/>");
                 }
@@ -10679,22 +11295,6 @@ Snap.plugin(function (Snap, _Element_, _future_me_, glob, _Fragment_, eve) {
         return el;
     };
 
-    //MeasureText
-    Snap.measureTextClientRect = function (text_el) {
-        if (!Snap._.measureSVG) {
-            Snap._.measureSVG = Snap(100, 100).attr("style", "position:absolute;left:-9999px;top:-9999px; pointer-events:none");
-        }
-        let temp_clone = text_el.node.cloneNode(true);
-        temp_clone.removeAttribute("transform");
-        Snap._.measureSVG.node.appendChild(temp_clone);
-        const rect = temp_clone.getBoundingClientRect();
-        const parent_rect = Snap._.measureSVG.node.getBoundingClientRect();
-        temp_clone.remove();
-        return {
-            left: rect.left - parent_rect.left, top: rect.top - parent_rect.top,
-            width: rect.width, height: rect.height
-        };
-    }
 })
 ;
 
@@ -12595,12 +13195,17 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             this.clearCHull();
         }
     })(-1);
+    // D32: Element.prototype.textPath (the font plugins' text-to-path method) shadows the
+    // per-element textPath property, so only an own property is the <textPath> child.
+    const ownTextPath = function (el) {
+        return Object.prototype.hasOwnProperty.call(el, "textPath") ? el.textPath : undefined;
+    };
     eve.on("snap.util.attr.textpath", function (value) {
         eve.stop();
         if (this.type == "text") {
             let id, tp, node;
-            if (!value && this.textPath) {
-                tp = this.textPath;
+            if (!value && ownTextPath(this)) {
+                tp = ownTextPath(this);
                 while (tp.node.firstChild) {
                     this.node.appendChild(tp.node.firstChild);
                 }
@@ -12627,7 +13232,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
                 }
             }
             if (id) {
-                tp = this.textPath;
+                tp = ownTextPath(this);
                 node = this.node;
                 if (tp) {
                     tp.attr({"xlink:href": "#" + id});
@@ -12747,7 +13352,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
     })(-1);
     eve.on("snap.util.getattr.textpath", function () {
         eve.stop();
-        return this.textPath;
+        return ownTextPath(this);
     })(-1);
     // Markers
     (function () {
@@ -18041,13 +18646,51 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             Snap.unmousemove(dragMove).unmouseup(dragUp);
             let i = drag.length,
                 dragi;
+            const dragged = [];
             while (i--) {
                 dragi = drag[i];
+                dragged.push(dragi.el.node);
                 dragi.el._drag = {};
                 eve(["snap", "drag", "end", dragi.el.id], dragi.end_scope || dragi.start_scope || dragi.move_scope || dragi.el, e);
                 eve.off("snap.drag.*." + dragi.el.id);
             }
             drag = [];
+            guardClickAfterDrag(dragged);
+        },
+        /**
+         * Clicks on a draggable element are stopped by its own listener. When the pointer is released
+         * outside the element the browser instead dispatches the click to a common ancestor, so a
+         * short-lived capture guard swallows that one click.
+         *
+         * @param {Node[]} nodes The nodes whose drag has just ended.
+         */
+        guardClickAfterDrag = function (nodes) {
+            if (!nodes.length) return;
+            const doc = nodes[0].ownerDocument || Snap.document();
+            const win = doc.defaultView || glob.win;
+            let timeout;
+            const release = function () {
+                doc.removeEventListener("click", guard, true);
+                doc.removeEventListener("mousedown", release, true);
+                doc.removeEventListener("touchstart", release, true);
+                win.clearTimeout(timeout);
+            };
+            const guard = function (ev) {
+                release();
+                // ev.target is retargeted to the shadow host at document level; use the real target
+                const target = (ev.composedPath && ev.composedPath()[0]) || ev.target;
+                if (nodes.some(function (n) {
+                    return n === target || n.contains(target);
+                })) {
+                    return; // handled by the element's own click stopper
+                }
+                ev.stopImmediatePropagation();
+            };
+            doc.addEventListener("click", guard, true);
+            doc.addEventListener("mousedown", release, true);
+            doc.addEventListener("touchstart", release, true);
+            // Touch browsers may dispatch the compatibility click after a delay.
+            timeout = win.setTimeout(release, 500);
         };
     /**
      * Generates pointer helper methods such as `element.click`, `element.mousemove`, and their
@@ -18221,7 +18864,12 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
                                ? glob.win.MouseEvent
                                : (typeof MouseEvent !== "undefined" ? MouseEvent : null);
                            if (MouseEventCtor) {
-                               el.node.dispatchEvent(new MouseEventCtor("click", {bubbles: true, cancelable: true}));
+                               el._altClicking = true;
+                               try {
+                                   el.node.dispatchEvent(new MouseEventCtor("click", {bubbles: true, cancelable: true}));
+                               } finally {
+                                   el._altClicking = false;
+                               }
                            }
                         }
                         eve("snap.drag.click." + el.id)
@@ -18242,7 +18890,12 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
 
         eve.on(["drag", "init", el.id], start);
         el._drag = {};
-        draggable.push({el: el, start: start, init: init});
+        // Clicks never leave a draggable element; the synthetic alt-click is exempt.
+        const stopClick = function (ev) {
+            if (!el._altClicking) ev.stopPropagation();
+        };
+        el.node.addEventListener("click", stopClick, false);
+        draggable.push({el: el, start: start, init: init, stopClick: stopClick});
         el.mousedown(init, undefined, {
             type: "drag",
             params: [onmove, onstart, onend, move_scope, start_scope, end_scope]
@@ -18267,6 +18920,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
         let i = draggable.length;
         while (i--) if (draggable[i].el == this) {
             this.unmousedown(draggable[i].init);
+            this.node.removeEventListener("click", draggable[i].stopClick, false);
             draggable.splice(i, 1);
             eve.unbind("drag.*." + this.id);
             eve.unbind("drag.init." + this.id);
@@ -32213,7 +32867,8 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             }).replace(/&[a-zA-Z0-9#]+;/g, function (match) {
                 return htmlEntities[match] || match;
             });
-            return result.replace(/ /g, '_');
+            return result;
+            // return result.replace(/ /g, '_');
 
         };
 
@@ -32535,17 +33190,20 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
          *
          * @function Snap.Element#repositionInGroup
          * @param {Snap.Element} group The new group-like container or root svg.
-         * @returns {Snap.Element|undefined} Returns the element when the move succeeds, otherwise leaves it untouched.
+         * @param {boolean} matrix_only
+         * @returns {Snap.Element|Snap.Matrix|undefined} Returns the element when the move succeeds, otherwise leaves it untouched.
          * @example
          * const layer = paper.g();
          * rect.repositionInGroup(layer); // rect visually remains in place but becomes a child of `layer`
          */
-        Element.prototype.repositionInGroup = function (group) {
+        Element.prototype.repositionInGroup = function (group, matrix_only) {
             if (!group.isGroupLike() && group.type !== "svg") return;
             if (this.parent() === group) return;
             const diffMatrix = this.transform().diffMatrix;
             const gr_Matrix = group.transform().totalMatrix;
             const new_trans = diffMatrix.multLeft(gr_Matrix.invert());
+            if (matrix_only) return new_trans;
+
             group.add(this);
             this.addTransform(new_trans);
         };
@@ -32657,6 +33315,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
          * @returns {number} Width in pixels.
          */
         Element.prototype.getClientWidth = function (skip_style) {
+            if (this.node.nodeType !== 1) return 0; //no box: a shadow root or document reached from an unrendered child
             if (this.node.clientWidth) return this.node.clientWidth;
             if (!skip_style) {
                 let width = Snap.window().getComputedStyle(this.node).width;
@@ -32684,6 +33343,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
          * @returns {number} Height in pixels.
          */
         Element.prototype.getClientHeight = function (skip_style) {
+            if (this.node.nodeType !== 1) return 0; //no box: a shadow root or document reached from an unrendered child
             if (this.node.clientHeight) return this.node.clientHeight;
             if (!skip_style) {
                 let height = Snap.window().getComputedStyle(this.node).height;
@@ -32843,12 +33503,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             }
             paths.forEach((p) => roots.push(p));
 
-            roots.sort((a, b) => {
-                if (a === b) return 0;
-                if (a.isAbove(b)) return -1;
-                if (a.isBelow(b)) return 1;
-                return 0;
-            });
+            roots.sort(Snap.positionComparator);
 
             return roots;
         }
@@ -32876,12 +33531,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             if (this._searchPaths.includes(target)) return this;
 
             this._searchPaths.push(target);
-            this._searchPaths.sort((a, b) => {
-                if (a === b) return 0;
-                if (a.isAbove(b)) return -1;
-                if (a.isBelow(b)) return 1;
-                return 0;
-            });
+            this._searchPaths.sort(Snap.positionComparator);
 
             if (!this._searchPathListeners[target.id]) {
                 const owner = this;
@@ -33091,7 +33741,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
          * The group element is removed after flattening.
          *
          * @function Snap.Element#flatten
-         * @param {boolean} [process_css=false] When true, propagates the group's classes and styles to all children.
+         * @param {boolean} [process_css=false] When true, propagates the group's classes, styles, and other attributes to all children; the transform is composed separately.
          * @returns {Snap.Element} The element (for non-groups) or undefined after removal (for groups).
          */
         Element.prototype.flatten = function (process_css) {
@@ -33099,10 +33749,16 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             const children = this.getChildren();
             let after_el = this;
             let trans = this.getLocalMatrix();
-            let cl, style;
+            let cl, style, attrs;
             if (process_css) {
                 cl = this.attr("class");
                 style = this.getStyle();
+                attrs = this.getAttributes();
+                delete attrs.style;
+                delete attrs.class;
+                delete attrs.id;
+                delete attrs.transform;
+                if (Object.keys(attrs).length === 0) attrs = null;
             }
 
             if (trans.isIdentity()) trans = undefined;
@@ -33111,6 +33767,15 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
                 if (trans) child.addTransform(trans);
                 if (process_css) {
                     if (cl) child.addClass(cl);
+                    if (attrs) {
+                        const missingAttrs = {};
+                        Object.keys(attrs).forEach((name) => {
+                            if (!child.node.hasAttribute(name)) {
+                                missingAttrs[name] = attrs[name];
+                            }
+                        });
+                        child.attr_force(missingAttrs);
+                    }
                     if (style) {
                         const ch_style = child.getStyle();
                         const new_style = Object.assign(
@@ -33764,7 +34429,10 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
          *
          * Emits `drag.rotDrag.select.start` with the initial local matrix and
          * `drag.rotDrag.select.end` with the current and initial matrices. On
-         * completion, the element's bounding-box cache is updated.
+         * completion, the element's bounding-box cache is updated. Each move
+         * emits `drag.rotDrag.select.on` with `(angle, rotating, pivot, cursor)`:
+         * the gesture's applied rotation in degrees, whether rotation is engaged,
+         * and the pivot and cursor in `coordTarget` units.
          *
          * @function Snap.Element#rotDrag
          * @param {Snap.Element} [el=this] Optional element to transform when a
@@ -33772,7 +34440,15 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
          * @param {Object} [mcontext] Drag move context.
          * @param {Snap.Element} [mcontext.coordTarget=el.paper] Coordinate
          * target used to convert pointer coordinates and screen distances.
-         * @param {Object} [mcontext.limits] Reserved rotation limits context.
+         * @param {Object} [mcontext.limits] Limits: `{minAngle, maxAngle}` bound the rotation of
+         * one gesture (degrees, relative to its start); `axis: 'x'|'y'` restricts translation to
+         * one axis; `bounds: {x, y, width, height}` (coordTarget units) keeps the centre of mass
+         * inside a box.
+         * @param {Object} [mcontext.options] Tuning, defaults in brackets: `minCutoff` [1.5],
+         * `beta` [0.03], `dCutoff` [1] (cursor filter), `deadZonePx` [6], `resumePx` [12]
+         * (rotation hysteresis, screen px), `maxDegPerSec` [540], `snapDeg` [15].
+         * Modifiers are read from the live pointer event: Shift translates only, Alt rotates
+         * only about the centre of mass, Ctrl/Cmd snaps the gesture's rotation to `snapDeg`.
          * @param {Object} [scontext] Drag start context.
          * @param {Object} [econtext] Drag end context.
          * @returns {Snap.Element} The drag-binding element for chaining.
@@ -33788,13 +34464,14 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             }
             const limits = mcontext && mcontext.limits;
             const coordTarget = (mcontext && mcontext.coordTarget) || el.paper;
+            const options = rotDragOptions(mcontext && mcontext.options);
 
             return this.drag(function (dx, dy, x, y, ev) {
                     ev.stopPropagation();
-                    rotDragOp(dx, dy, x, y, el, coordTarget, limits);
+                    rotDragOp(dx, dy, x, y, el, coordTarget, limits, options, ev);
                 }, function (x, y, ev) {
                     ev.stopPropagation();
-                    startRotDrag(x, y, ev, el, coordTarget, limits);
+                    startRotDrag(x, y, ev, el, coordTarget, limits, options);
                 }, function (ev) {
                     ev.stopPropagation();
                     endRotDrag(ev, el);
@@ -33887,6 +34564,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
 
             //Start
             const smv = (x, y) => {
+                params.localPoint = params.globalPoint = undefined;
                 original_opacity = this.attr("opacity") || 1;
                 params.clone = el.clone();
                 params.clone.attr({opacity: original_opacity * .5})
@@ -33920,25 +34598,33 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
 
             //End
             const emv = () => {
+                const clone = params.clone, opacity = original_opacity;
                 const recover = () => {
-                    el.attr({opacity: original_opacity});
-                    params.clone && params.clone.remove();
+                    el.attr({opacity: opacity});
+                    clone && clone.remove();
                 }
                 if (!params.localPoint) return recover();
 
-                if (end_event) {
-                    local_eve.a(end_event, this, params);
-                } else {
-                    local_eve.a(["drag", "make_draggable", "end", this.id], this, params);
-                }
-                // console.log("end", localPt.x, localPt.y)
-                if (animate) {
-                    params.clone.animateTransform(original_trans, animate, mina.easeinout, recover)
-                } else {
-                    params.clone.transform(original_trans);
-                    recover();
-                }
+                // The drop listeners run asynchronously (eve.a) and read the clone where it was dropped:
+                // put it back only once they are done.
+                const back = () => {
+                    if (animate) {
+                        clone.animateTransform(original_trans, animate, mina.easeinout, recover)
+                    } else {
+                        clone.transform(original_trans);
+                        recover();
+                    }
+                };
+                const done = (end_event) ? local_eve.a(end_event, this, params)
+                    : local_eve.a(["drag", "make_draggable", "end", this.id], this, params);
+                Promise.all(Array.isArray(done) ? done : []).then(back, back);
             };
+
+            // A short drag that moved is a drag, not a click.
+            const click = (typeof alt_click === "function") ? function () {
+                const p = params.localPoint;
+                if (!p || Math.abs(p.x) + Math.abs(p.y) < 4) return alt_click.apply(this, arguments);
+            } : alt_click;
 
             return this.drag((dx, dy, x, y, ev) => {
                     ev.stopPropagation();
@@ -33951,7 +34637,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
                     ev.stopPropagation();
                     // console.log(ev);
                     emv();
-                }, undefined, undefined, undefined, alt_click
+                }, undefined, undefined, undefined, click
             );
         }
 
@@ -34260,16 +34946,27 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             }
         };
 
-        const ROT_DRAG_MIN_CUTOFF = 1.5;
-        const ROT_DRAG_BETA = 0.03;
-        const ROT_DRAG_DERIVATIVE_CUTOFF = 1;
+        const ROT_DRAG_DEFAULTS = {
+            minCutoff: 1.5, beta: 0.03, dCutoff: 1,
+            deadZonePx: 6, resumePx: 12, maxDegPerSec: 540, snapDeg: 15,
+        };
+
+        function rotDragOptions(options) {
+            const out = Object.assign({}, ROT_DRAG_DEFAULTS);
+            if (options) {
+                for (const k in ROT_DRAG_DEFAULTS) {
+                    if (typeof options[k] === "number" && isFinite(options[k])) out[k] = options[k];
+                }
+            }
+            return out;
+        }
 
         function lowPassAlpha(cutoff, deltaTime) {
             const tau = 1 / (2 * Math.PI * cutoff);
             return 1 / (1 + tau / deltaTime);
         }
 
-        function filterRotDragCursor(cursorPoint, el, coordTarget) {
+        function filterRotDragCursor(cursorPoint, el, coordTarget, opt) {
             const now = Date.now();
             const filter = el.data('rot_drag_filter');
             const deltaTime = Math.max((now - filter.time) / 1000, 1 / 120);
@@ -34277,8 +34974,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
                 x: (cursorPoint.x - filter.raw.x) / deltaTime,
                 y: (cursorPoint.y - filter.raw.y) / deltaTime
             };
-            const derivativeAlpha = lowPassAlpha(ROT_DRAG_DERIVATIVE_CUTOFF,
-                deltaTime);
+            const derivativeAlpha = lowPassAlpha(opt.dCutoff, deltaTime);
             filter.velocity.x += derivativeAlpha *
                 (rawVelocity.x - filter.velocity.x);
             filter.velocity.y += derivativeAlpha *
@@ -34287,8 +34983,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             const unitsPerPixel = coordTarget.getFromScreenDistance(1);
             const speed = Snap.len(0, 0, filter.velocity.x, filter.velocity.y) /
                 unitsPerPixel;
-            const alpha = lowPassAlpha(ROT_DRAG_MIN_CUTOFF + ROT_DRAG_BETA *
-                speed, deltaTime);
+            const alpha = lowPassAlpha(opt.minCutoff + opt.beta * speed, deltaTime);
             filter.point.x += alpha * (cursorPoint.x - filter.point.x);
             filter.point.y += alpha * (cursorPoint.y - filter.point.y);
             filter.raw = cursorPoint;
@@ -34297,7 +34992,10 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             return filter.point;
         }
 
-        function startRotDrag(x, y, ev, el, coordTarget, limits) {
+        function startRotDrag(x, y, ev, el, coordTarget, limits, options) {
+            const opt = options || rotDragOptions();
+            // D16: a deferred end of the previous gesture is completed first, in order
+            if (el.data('rot_drag_end_pending') !== undefined) finishRotDrag(el);
             if (el.data("active")) return;
             el.data("active", true);
             el.data('s', true);
@@ -34317,26 +35015,33 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             el.data('ocm', cm);
             el.data('lcm', cm);
             const delta = Snap.len(cursorPoint.x, cursorPoint.y, cm.x, cm.y);
-            const deadZone = coordTarget.getFromScreenDistance(6);
+            const deadZone = coordTarget.getFromScreenDistance(opt.deadZonePx);
             el.data('delta', delta);
             el.data('rot_drag_rotation_active', delta > deadZone);
+            el.data('rot_drag_raw_angle', 0); // unsnapped, unlimited rotation of this gesture
+            el.data('rot_drag_angle', 0); // rotation applied in this gesture
             el.data('angle', 0);
             el.data('ang_hist', []);
             eve(["drag", "rotDrag", "select", "start"], el, [localMatrix]);
             el.data('s', false);
         }
 
-        function rotDragOp(xxdx, xxdy, ax, ay, el, coordTarget, limits) {
+        function rotDragOp(xxdx, xxdy, ax, ay, el, coordTarget, limits, options, ev) {
+            const opt = options || rotDragOptions();
             const cursorPoint = el.getCursorPoint(ax, ay, coordTarget);
             const filter = el.data('rot_drag_filter');
+            if (!filter) return; // no gesture in progress
             const previousFilteredPoint = {x: filter.point.x, y: filter.point.y};
-            const filteredPoint = filterRotDragCursor(cursorPoint, el, coordTarget);
+            const filteredPoint = filterRotDragCursor(cursorPoint, el, coordTarget, opt);
+            const translateOnly = !!(ev && ev.shiftKey);
+            const rotateOnly = !translateOnly && !!(ev && ev.altKey);
+            const snapAngle = !!(ev && (ev.ctrlKey || ev.metaKey));
             const pt = el.paper.node.createSVGPoint();
 
             const lp = el.data('lp');
             const last_cm = el.data("lcm");
-            const deadZone = coordTarget.getFromScreenDistance(6);
-            const resumeDistance = coordTarget.getFromScreenDistance(12);
+            const deadZone = coordTarget.getFromScreenDistance(opt.deadZonePx);
+            const resumeDistance = coordTarget.getFromScreenDistance(opt.resumePx);
             const lever = {x: lp.x - last_cm.x, y: lp.y - last_cm.y};
             const displacement = {x: cursorPoint.x - lp.x, y: cursorPoint.y - lp.y};
             const filteredDisplacement = {
@@ -34364,10 +35069,23 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
                 lever.y * filteredDisplacement.x;
             const dotProduct = leverSquared + filteredDisplacement.x * lever.x +
                 filteredDisplacement.y * lever.y;
-            let angle_incr = rotationActive ?
+            const rotate = rotationActive && !translateOnly;
+            let angle_incr = rotate ?
                 Math.atan2(crossProduct, dotProduct) * 180 / Math.PI : 0;
-            const maxAngleStep = 540 * el.data('rot_drag_filter').deltaTime;
+            const maxAngleStep = opt.maxDegPerSec * el.data('rot_drag_filter').deltaTime;
             angle_incr = Math.max(-maxAngleStep, Math.min(maxAngleStep, angle_incr));
+            // Snapping and angle limits act on the gesture's accumulated rotation.
+            const raw_angle = el.data('rot_drag_raw_angle') + angle_incr;
+            el.data('rot_drag_raw_angle', raw_angle);
+            const applied_angle = el.data('rot_drag_angle');
+            let target_angle = raw_angle;
+            if (snapAngle && opt.snapDeg > 0) target_angle = Math.round(raw_angle / opt.snapDeg) * opt.snapDeg;
+            if (limits) {
+                if (typeof limits.minAngle === "number") target_angle = Math.max(limits.minAngle, target_angle);
+                if (typeof limits.maxAngle === "number") target_angle = Math.min(limits.maxAngle, target_angle);
+            }
+            angle_incr = rotate ? target_angle - applied_angle : 0;
+            el.data('rot_drag_angle', applied_angle + angle_incr);
             const angleRadians = angle_incr * Math.PI / 180;
             const cos = Math.cos(angleRadians);
             const sin = Math.sin(angleRadians);
@@ -34375,10 +35093,21 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
                 x: cos * lever.x - sin * lever.y,
                 y: sin * lever.x + cos * lever.y
             };
-            const translation = {
+            const translation = rotateOnly ? {x: 0, y: 0} : {
                 x: displacement.x - (rotatedLever.x - lever.x),
                 y: displacement.y - (rotatedLever.y - lever.y)
             };
+            if (limits) {
+                if (limits.axis === "x") translation.y = 0;
+                if (limits.axis === "y") translation.x = 0;
+                const b = limits.bounds;
+                if (b) {
+                    const cx = Math.max(b.x, Math.min(b.x + b.width, last_cm.x + translation.x));
+                    const cy = Math.max(b.y, Math.min(b.y + b.height, last_cm.y + translation.y));
+                    translation.x = cx - last_cm.x;
+                    translation.y = cy - last_cm.y;
+                }
+            }
 
             const pivot = el.paper.node.createSVGPoint();
             pivot.x = last_cm.x;
@@ -34398,22 +35127,47 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             last_cm.y += translation.y;
             el.data("lcm", last_cm);
             el.data('lp', cursorPoint);
+            // Feedback for UIs (R-09): gesture rotation (deg), whether rotation is engaged, the
+            // pivot (centre of mass) and the cursor, both in coordTarget units.
+            eve(["drag", "rotDrag", "select", "on"], el, el.data('rot_drag_angle'),
+                rotate, {x: last_cm.x, y: last_cm.y}, {x: cursorPoint.x, y: cursorPoint.y});
         }
+
+        const ROT_DRAG_MIN_GESTURE_MS = 200;
 
         function endRotDrag(ev, el) {
             if (el.data("active")) {
-                while (el.data('s') || (Date.now() - el.data('t') < 200)) {
+                // D16: a gesture shorter than 200 ms used to busy-wait here, blocking the main
+                // thread. Keep the 200 ms semantic by deferring the end instead.
+                const wait = ROT_DRAG_MIN_GESTURE_MS - (Date.now() - el.data('t'));
+                if (wait > 0) {
+                    const gesture = el.data('t');
+                    if (el.data('rot_drag_end_pending') !== gesture) {
+                        el.data('rot_drag_end_pending', gesture);
+                        mina.setTimeout(function () {
+                            // a later gesture may have flushed this end already
+                            if (el.data('rot_drag_end_pending') === gesture) finishRotDrag(el);
+                        }, wait);
+                    }
+                    return;
                 }
-
-                const cur_matrix = el.getLocalMatrix(STRICT_MODE);
-                const old_matrix = el.data('ot');
-                el.updateBBoxCache();
-                eve(["drag", "rotDrag", "select", "end"], el,
-                    [cur_matrix, old_matrix]);
-                el.data("active", false);
-                el.removeData('rot_drag_filter');
-                el.removeData('rot_drag_rotation_active');
+                finishRotDrag(el);
             }
+        }
+
+        function finishRotDrag(el) {
+            el.removeData('rot_drag_end_pending');
+            if (!el.data("active")) return;
+            const cur_matrix = el.getLocalMatrix(STRICT_MODE);
+            const old_matrix = el.data('ot');
+            el.updateBBoxCache();
+            eve(["drag", "rotDrag", "select", "end"], el,
+                [cur_matrix, old_matrix]);
+            el.data("active", false);
+            el.removeData('rot_drag_filter');
+            el.removeData('rot_drag_rotation_active');
+            el.removeData('rot_drag_raw_angle');
+            el.removeData('rot_drag_angle');
         }
 
         _.svgPoint = function (x, y, node) {
@@ -35136,6 +35890,8 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             if (external_bBox.height && external_bBox.width) {
                 let bBox = this.getBBox();
 
+                if (!bBox) return this;;
+
                 let x_scale = external_bBox.width / bBox.width;
                 let y_scale = external_bBox.height / bBox.height;
 
@@ -35214,6 +35970,8 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
 
             if (external_bBox.height && external_bBox.width) {
                 let bBox = this.getBBox();
+
+                if (!bBox) return this;
 
                 let x_scale = external_bBox.width / bBox.width;
                 let y_scale = external_bBox.height / bBox.height;
@@ -35449,6 +36207,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             }
 
             if (typeof style === "object") {
+                let visibility_changed = false;
                 for (let style_name in style) {
                     if (style.hasOwnProperty(style_name)) {
                         if (style_name === "imageFill") {
@@ -35487,12 +36246,15 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
                                     that.node.style[style_name] = important ?
                                         cleanStyle + " !important" : cleanStyle;
                                 }
+                                if (property === "display" || property === "visibility") visibility_changed = true;
 
                             }
                         }
 
                     }
                 }
+                //hiding/showing changes what ancestors' skip_hidden bboxes include
+                if (visibility_changed) that.clearHiddenCHull();
                 if (that.hasPartner()) that.setPartnerStyle(style);
             }
 
@@ -37488,6 +38250,47 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
          * @param {Snap.Element} [defs] Optional defs element to include.
          * @returns {string} Complete SVG markup string.
          */
+        // Properties a stylesheet commonly sets on SVG content. A standalone copy (an image) cannot see
+        // stylesheets outside the svg, e.g. a cross-origin <link> in a page or shadow root, whose rules
+        // cannot even be read; their effect is copied from the computed style instead.
+        const BAKED_STYLE_PROPERTIES = ["fill", "fill-opacity", "fill-rule", "stroke", "stroke-width",
+            "stroke-opacity", "stroke-dasharray", "stroke-linecap", "stroke-linejoin", "opacity", "display",
+            "visibility", "font-family", "font-size", "font-weight", "font-style", "text-anchor"];
+
+        /**
+         * SVG markup of a node in which elements with a class carry their computed values of
+         * BAKED_STYLE_PROPERTIES inline, so it renders as on screen without the page's stylesheets.
+         * Works on a clone; the live document is not changed. Without a window (node), plain markup.
+         * @param {Snap.Element} element Element to serialize.
+         * @param {boolean} [inner=false] Serialize the children only.
+         * @returns {string} Markup.
+         */
+        function standaloneMarkup(element, inner) {
+            const node = element.node;
+            const win = node.ownerDocument && node.ownerDocument.defaultView;
+            if (!win || !win.getComputedStyle || !win.XMLSerializer) {
+                return inner ? element.innerSVG() : element.outerSVG();
+            }
+            const clone = node.cloneNode(true);
+            const originals = [node, ...node.querySelectorAll("[class]")];
+            const copies = [clone, ...clone.querySelectorAll("[class]")];
+            for (let i = 0; i < originals.length; i++) {
+                if (!originals[i].getAttribute("class") || !copies[i].style) continue;
+                const computed = win.getComputedStyle(originals[i]);
+                for (const prop of BAKED_STYLE_PROPERTIES) {
+                    let value = computed.getPropertyValue(prop);
+                    if (!value) continue;
+                    // A paint server must stay a local reference (#id) in the standalone copy.
+                    value = value.replace(/url\((["']?)[^#"')]*#/g, "url($1#");
+                    copies[i].style.setProperty(prop, value);
+                }
+            }
+            const serializer = new win.XMLSerializer();
+            return inner
+                ? Array.from(clone.childNodes).map((child) => serializer.serializeToString(child)).join("")
+                : serializer.serializeToString(clone);
+        }
+
         Element.prototype.svgEncapsulate = function (element, width, height, inner, x, y, view_width, view_height, defs) {
             view_width = view_width || width;
             view_height = view_height || height;
@@ -37497,14 +38300,31 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             let svg_data = "<svg xmlns=\"http://www.w3.org/2000/svg\" x=\"0\" y=\"0\" width=\"" + width + "\" height=\"" + height + "\" " + "viewBox=\"" + x + " " + y + " " + view_width + " " + view_height + "\"" + ">";
 
             defs = defs || Snap._.getSomeDefs(this.paper);  //this.gui.def_resources;
-            let defsSVG = defs.outerSVG();
+            if (!defs.node) defs = Snap(defs); // D39: getSomeDefs returns a DOM node, not an Element
+            let defsSVG = standaloneMarkup(defs);
             if (!defsSVG.startsWith("<defs")) {
                 svg_data += "<defs>" + defsSVG + "</defs>";
             } else {
                 svg_data += defsSVG;
             }
 
-            svg_data += (inner) ? element.innerSVG() : element.outerSVG();
+            // Class-based fills, fonts, etc. come from <style> blocks of the source SVG. The standalone copy
+            // cannot see them, so carry them over (skipping any that are serialized with defs or the element).
+            let root_svg = element.node;
+            while (root_svg && root_svg.ownerSVGElement) root_svg = root_svg.ownerSVGElement;
+            if (root_svg && root_svg.querySelectorAll) {
+                const styles = root_svg.querySelectorAll("style");
+                for (let i = 0; i < styles.length; i++) {
+                    const style_node = styles[i];
+                    if (element.node.contains(style_node) || (defs.node && defs.node.contains(style_node))) continue;
+                    const css = style_node.textContent;
+                    if (css && css.trim()) {
+                        svg_data += "<style><![CDATA[" + css.split("]]>").join("]]]]><![CDATA[>") + "]]></style>";
+                    }
+                }
+            }
+
+            svg_data += standaloneMarkup(element, inner);
             svg_data += "</svg>";
 
             return svg_data;
@@ -37525,7 +38345,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
         Element.prototype.svgEncapsulateBox = function (element, border, width, height, bbox, defs) {
             border = border || 0;
             bbox = bbox || element.getBBoxApprox();
-            width = width || bbox.with + 2 * border;
+            width = width || bbox.width + 2 * border;
             height = height || bbox.height + 2 * border;
 
             return this.svgEncapsulate(element, width, height, false, bbox.x - border, bbox.y - border, bbox.width + 2 * border, bbox.height + 2 * border, defs);
@@ -37563,14 +38383,35 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
                 }
                 // console.log("ratios", width / height, bbox.width / bbox.height);
             }
+            if (!width) {
+                bbox = this.getBBoxApprox();
+                width = bbox.width + 2 * border;
+                height = bbox.height + 2 * border;
+            }
+            // The canvas and the returned ImageData need whole pixel dimensions.
+            width = Math.max(1, Math.round(width));
+            height = Math.max(1, Math.ceil(height));
+
             // getBitmap may be called while an element is hidden using either display or visibility.
-            // Force a visible snapshot state, then restore both attributes immediately.
-            let disp = this.attr("display");
-            let visibility = this.attr("visibility");
-            this.attr({display: "", visibility: "visible"});
-            let svg_data = this.svgEncapsulateBox(this, border, width, height,
-                bbox, defs);
-            this.attr({display: disp, visibility: visibility});
+            // Force a visible snapshot state on the node itself, then restore its exact previous markup
+            // (reading the values back through attr() would write computed/inherited values onto the element).
+            const node = this.node;
+            const old_style = node.getAttribute("style");
+            const old_display = node.getAttribute("display");
+            const old_visibility = node.getAttribute("visibility");
+            if (old_display !== null) node.removeAttribute("display");
+            if (old_visibility !== null) node.removeAttribute("visibility");
+            if (node.style.display === "none") node.style.display = "";
+            node.style.visibility = "visible";
+            let svg_data;
+            try {
+                svg_data = this.svgEncapsulateBox(this, border, width, height,
+                    bbox, defs);
+            } finally {
+                if (old_style === null) node.removeAttribute("style"); else node.setAttribute("style", old_style);
+                if (old_display !== null) node.setAttribute("display", old_display);
+                if (old_visibility !== null) node.setAttribute("visibility", old_visibility);
+            }
 
             let canvas = document.createElement("canvas");
 

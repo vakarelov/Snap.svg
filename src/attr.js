@@ -288,12 +288,17 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             this.clearCHull();
         }
     })(-1);
+    // D32: Element.prototype.textPath (the font plugins' text-to-path method) shadows the
+    // per-element textPath property, so only an own property is the <textPath> child.
+    const ownTextPath = function (el) {
+        return Object.prototype.hasOwnProperty.call(el, "textPath") ? el.textPath : undefined;
+    };
     eve.on("snap.util.attr.textpath", function (value) {
         eve.stop();
         if (this.type == "text") {
             let id, tp, node;
-            if (!value && this.textPath) {
-                tp = this.textPath;
+            if (!value && ownTextPath(this)) {
+                tp = ownTextPath(this);
                 while (tp.node.firstChild) {
                     this.node.appendChild(tp.node.firstChild);
                 }
@@ -320,7 +325,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
                 }
             }
             if (id) {
-                tp = this.textPath;
+                tp = ownTextPath(this);
                 node = this.node;
                 if (tp) {
                     tp.attr({"xlink:href": "#" + id});
@@ -440,7 +445,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
     })(-1);
     eve.on("snap.util.getattr.textpath", function () {
         eve.stop();
-        return this.textPath;
+        return ownTextPath(this);
     })(-1);
     // Markers
     (function () {

@@ -1284,21 +1284,5 @@ Snap.plugin(function (Snap, _Element_, _future_me_, glob, _Fragment_, eve) {
         return el;
     };
 
-    //MeasureText
-    Snap.measureTextClientRect = function (text_el) {
-        if (!Snap._.measureSVG) {
-            Snap._.measureSVG = Snap(100, 100).attr("style", "position:absolute;left:-9999px;top:-9999px; pointer-events:none");
-        }
-        let temp_clone = text_el.node.cloneNode(true);
-        temp_clone.removeAttribute("transform");
-        Snap._.measureSVG.node.appendChild(temp_clone);
-        const rect = temp_clone.getBoundingClientRect();
-        const parent_rect = Snap._.measureSVG.node.getBoundingClientRect();
-        temp_clone.remove();
-        return {
-            left: rect.left - parent_rect.left, top: rect.top - parent_rect.top,
-            width: rect.width, height: rect.height
-        };
-    }
 })
 ;

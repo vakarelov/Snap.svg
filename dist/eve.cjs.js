@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// build: 2026-10-08
+// build: 2026-12-02
 
 // Copyright (c) 2017 Adobe Systems Incorporated. All rights reserved.
 //
@@ -576,6 +576,20 @@
 
         events = event_groups[group];
         if (eve.hasOwnProperty("_events")) eve._events = events.n;
+    };
+
+    /**
+     * eve.removeGroup @method
+     *
+     * Discards an event group and all of its handlers, e.g. when the gui owning it is destroyed.
+     * If the group is active, the default group becomes active.
+     *
+     * @param {string} group - name of the event group
+     */
+    eve.removeGroup = function (group) {
+        if (!group || group === "default" || !event_groups.hasOwnProperty(group)) return;
+        if (events === event_groups[group]) eve.setGroup();
+        delete event_groups[group];
     };
 
     /**

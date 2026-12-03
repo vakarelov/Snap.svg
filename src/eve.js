@@ -561,6 +561,20 @@
     };
 
     /**
+     * eve.removeGroup @method
+     *
+     * Discards an event group and all of its handlers, e.g. when the gui owning it is destroyed.
+     * If the group is active, the default group becomes active.
+     *
+     * @param {string} group - name of the event group
+     */
+    eve.removeGroup = function (group) {
+        if (!group || group === "default" || !event_groups.hasOwnProperty(group)) return;
+        if (events === event_groups[group]) eve.setGroup();
+        delete event_groups[group];
+    };
+
+    /**
      * eve.fireInGroup @method
      *
      * Fires an event within a specific event group context.

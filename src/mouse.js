@@ -209,13 +209,51 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
             Snap.unmousemove(dragMove).unmouseup(dragUp);
             let i = drag.length,
                 dragi;
+            const dragged = [];
             while (i--) {
                 dragi = drag[i];
+                dragged.push(dragi.el.node);
                 dragi.el._drag = {};
                 eve(["snap", "drag", "end", dragi.el.id], dragi.end_scope || dragi.start_scope || dragi.move_scope || dragi.el, e);
                 eve.off("snap.drag.*." + dragi.el.id);
             }
             drag = [];
+            guardClickAfterDrag(dragged);
+        },
+        /**
+         * Clicks on a draggable element are stopped by its own listener. When the pointer is released
+         * outside the element the browser instead dispatches the click to a common ancestor, so a
+         * short-lived capture guard swallows that one click.
+         *
+         * @param {Node[]} nodes The nodes whose drag has just ended.
+         */
+        guardClickAfterDrag = function (nodes) {
+            if (!nodes.length) return;
+            const doc = nodes[0].ownerDocument || Snap.document();
+            const win = doc.defaultView || glob.win;
+            let timeout;
+            const release = function () {
+                doc.removeEventListener("click", guard, true);
+                doc.removeEventListener("mousedown", release, true);
+                doc.removeEventListener("touchstart", release, true);
+                win.clearTimeout(timeout);
+            };
+            const guard = function (ev) {
+                release();
+                // ev.target is retargeted to the shadow host at document level; use the real target
+                const target = (ev.composedPath && ev.composedPath()[0]) || ev.target;
+                if (nodes.some(function (n) {
+                    return n === target || n.contains(target);
+                })) {
+                    return; // handled by the element's own click stopper
+                }
+                ev.stopImmediatePropagation();
+            };
+            doc.addEventListener("click", guard, true);
+            doc.addEventListener("mousedown", release, true);
+            doc.addEventListener("touchstart", release, true);
+            // Touch browsers may dispatch the compatibility click after a delay.
+            timeout = win.setTimeout(release, 500);
         };
     /**
      * Generates pointer helper methods such as `element.click`, `element.mousemove`, and their
@@ -389,7 +427,12 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
                                ? glob.win.MouseEvent
                                : (typeof MouseEvent !== "undefined" ? MouseEvent : null);
                            if (MouseEventCtor) {
-                               el.node.dispatchEvent(new MouseEventCtor("click", {bubbles: true, cancelable: true}));
+                               el._altClicking = true;
+                               try {
+                                   el.node.dispatchEvent(new MouseEventCtor("click", {bubbles: true, cancelable: true}));
+                               } finally {
+                                   el._altClicking = false;
+                               }
                            }
                         }
                         eve("snap.drag.click." + el.id)
@@ -410,7 +453,12 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
 
         eve.on(["drag", "init", el.id], start);
         el._drag = {};
-        draggable.push({el: el, start: start, init: init});
+        // Clicks never leave a draggable element; the synthetic alt-click is exempt.
+        const stopClick = function (ev) {
+            if (!el._altClicking) ev.stopPropagation();
+        };
+        el.node.addEventListener("click", stopClick, false);
+        draggable.push({el: el, start: start, init: init, stopClick: stopClick});
         el.mousedown(init, undefined, {
             type: "drag",
             params: [onmove, onstart, onend, move_scope, start_scope, end_scope]
@@ -435,6 +483,7 @@ Snap.plugin(function (Snap, Element, Paper, glob, Fragment, eve) {
         let i = draggable.length;
         while (i--) if (draggable[i].el == this) {
             this.unmousedown(draggable[i].init);
+            this.node.removeEventListener("click", draggable[i].stopClick, false);
             draggable.splice(i, 1);
             eve.unbind("drag.*." + this.id);
             eve.unbind("drag.init." + this.id);

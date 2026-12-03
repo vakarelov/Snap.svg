@@ -282,7 +282,9 @@ module.exports = function (grunt) {
                 command: './node_modules/eslint/bin/eslint.js ' + core.join(' '),
             },
             jsdoc_json: {
-                command: 'if not exist doc\\json mkdir doc\\json && npx jsdoc -X -c djsdoc.config.js -r src > doc\\json\\documentation.json',
+                // jsdoc 3.6 (pulled in by grunt-jsdoc) still calls util.isRegExp/isDate/isError, which Node 22 warns
+                // about (DEP0047/DEP0048/DEP0055). --no-deprecation silences only those warnings in this run.
+                command: 'if not exist doc\\json mkdir doc\\json && node --no-deprecation node_modules\\jsdoc\\jsdoc.js -X -c djsdoc.config.js -r src > doc\\json\\documentation.json',
             },
             build_tutorials: {
                 command: 'node demos/Tutorial_new/build-tutorials.js',

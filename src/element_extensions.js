@@ -227,17 +227,20 @@
          *
          * @function Snap.Element#repositionInGroup
          * @param {Snap.Element} group The new group-like container or root svg.
-         * @returns {Snap.Element|undefined} Returns the element when the move succeeds, otherwise leaves it untouched.
+         * @param {boolean} matrix_only
+         * @returns {Snap.Element|Snap.Matrix|undefined} Returns the element when the move succeeds, otherwise leaves it untouched.
          * @example
          * const layer = paper.g();
          * rect.repositionInGroup(layer); // rect visually remains in place but becomes a child of `layer`
          */
-        Element.prototype.repositionInGroup = function (group) {
+        Element.prototype.repositionInGroup = function (group, matrix_only) {
             if (!group.isGroupLike() && group.type !== "svg") return;
             if (this.parent() === group) return;
             const diffMatrix = this.transform().diffMatrix;
             const gr_Matrix = group.transform().totalMatrix;
             const new_trans = diffMatrix.multLeft(gr_Matrix.invert());
+            if (matrix_only) return new_trans;
+
             group.add(this);
             this.addTransform(new_trans);
         };
@@ -349,6 +352,7 @@
          * @returns {number} Width in pixels.
          */
         Element.prototype.getClientWidth = function (skip_style) {
+            if (this.node.nodeType !== 1) return 0; //no box: a shadow root or document reached from an unrendered child
             if (this.node.clientWidth) return this.node.clientWidth;
             if (!skip_style) {
                 let width = Snap.window().getComputedStyle(this.node).width;
@@ -376,6 +380,7 @@
          * @returns {number} Height in pixels.
          */
         Element.prototype.getClientHeight = function (skip_style) {
+            if (this.node.nodeType !== 1) return 0; //no box: a shadow root or document reached from an unrendered child
             if (this.node.clientHeight) return this.node.clientHeight;
             if (!skip_style) {
                 let height = Snap.window().getComputedStyle(this.node).height;
@@ -535,12 +540,7 @@
             }
             paths.forEach((p) => roots.push(p));
 
-            roots.sort((a, b) => {
-                if (a === b) return 0;
-                if (a.isAbove(b)) return -1;
-                if (a.isBelow(b)) return 1;
-                return 0;
-            });
+            roots.sort(Snap.positionComparator);
 
             return roots;
         }
@@ -568,12 +568,7 @@
             if (this._searchPaths.includes(target)) return this;
 
             this._searchPaths.push(target);
-            this._searchPaths.sort((a, b) => {
-                if (a === b) return 0;
-                if (a.isAbove(b)) return -1;
-                if (a.isBelow(b)) return 1;
-                return 0;
-            });
+            this._searchPaths.sort(Snap.positionComparator);
 
             if (!this._searchPathListeners[target.id]) {
                 const owner = this;
@@ -783,7 +778,7 @@
          * The group element is removed after flattening.
          *
          * @function Snap.Element#flatten
-         * @param {boolean} [process_css=false] When true, propagates the group's classes and styles to all children.
+         * @param {boolean} [process_css=false] When true, propagates the group's classes, styles, and other attributes to all children; the transform is composed separately.
          * @returns {Snap.Element} The element (for non-groups) or undefined after removal (for groups).
          */
         Element.prototype.flatten = function (process_css) {
@@ -791,10 +786,16 @@
             const children = this.getChildren();
             let after_el = this;
             let trans = this.getLocalMatrix();
-            let cl, style;
+            let cl, style, attrs;
             if (process_css) {
                 cl = this.attr("class");
                 style = this.getStyle();
+                attrs = this.getAttributes();
+                delete attrs.style;
+                delete attrs.class;
+                delete attrs.id;
+                delete attrs.transform;
+                if (Object.keys(attrs).length === 0) attrs = null;
             }
 
             if (trans.isIdentity()) trans = undefined;
@@ -803,6 +804,15 @@
                 if (trans) child.addTransform(trans);
                 if (process_css) {
                     if (cl) child.addClass(cl);
+                    if (attrs) {
+                        const missingAttrs = {};
+                        Object.keys(attrs).forEach((name) => {
+                            if (!child.node.hasAttribute(name)) {
+                                missingAttrs[name] = attrs[name];
+                            }
+                        });
+                        child.attr_force(missingAttrs);
+                    }
                     if (style) {
                         const ch_style = child.getStyle();
                         const new_style = Object.assign(
@@ -1456,7 +1466,10 @@
          *
          * Emits `drag.rotDrag.select.start` with the initial local matrix and
          * `drag.rotDrag.select.end` with the current and initial matrices. On
-         * completion, the element's bounding-box cache is updated.
+         * completion, the element's bounding-box cache is updated. Each move
+         * emits `drag.rotDrag.select.on` with `(angle, rotating, pivot, cursor)`:
+         * the gesture's applied rotation in degrees, whether rotation is engaged,
+         * and the pivot and cursor in `coordTarget` units.
          *
          * @function Snap.Element#rotDrag
          * @param {Snap.Element} [el=this] Optional element to transform when a
@@ -1464,7 +1477,15 @@
          * @param {Object} [mcontext] Drag move context.
          * @param {Snap.Element} [mcontext.coordTarget=el.paper] Coordinate
          * target used to convert pointer coordinates and screen distances.
-         * @param {Object} [mcontext.limits] Reserved rotation limits context.
+         * @param {Object} [mcontext.limits] Limits: `{minAngle, maxAngle}` bound the rotation of
+         * one gesture (degrees, relative to its start); `axis: 'x'|'y'` restricts translation to
+         * one axis; `bounds: {x, y, width, height}` (coordTarget units) keeps the centre of mass
+         * inside a box.
+         * @param {Object} [mcontext.options] Tuning, defaults in brackets: `minCutoff` [1.5],
+         * `beta` [0.03], `dCutoff` [1] (cursor filter), `deadZonePx` [6], `resumePx` [12]
+         * (rotation hysteresis, screen px), `maxDegPerSec` [540], `snapDeg` [15].
+         * Modifiers are read from the live pointer event: Shift translates only, Alt rotates
+         * only about the centre of mass, Ctrl/Cmd snaps the gesture's rotation to `snapDeg`.
          * @param {Object} [scontext] Drag start context.
          * @param {Object} [econtext] Drag end context.
          * @returns {Snap.Element} The drag-binding element for chaining.
@@ -1480,13 +1501,14 @@
             }
             const limits = mcontext && mcontext.limits;
             const coordTarget = (mcontext && mcontext.coordTarget) || el.paper;
+            const options = rotDragOptions(mcontext && mcontext.options);
 
             return this.drag(function (dx, dy, x, y, ev) {
                     ev.stopPropagation();
-                    rotDragOp(dx, dy, x, y, el, coordTarget, limits);
+                    rotDragOp(dx, dy, x, y, el, coordTarget, limits, options, ev);
                 }, function (x, y, ev) {
                     ev.stopPropagation();
-                    startRotDrag(x, y, ev, el, coordTarget, limits);
+                    startRotDrag(x, y, ev, el, coordTarget, limits, options);
                 }, function (ev) {
                     ev.stopPropagation();
                     endRotDrag(ev, el);
@@ -1961,16 +1983,27 @@
             }
         };
 
-        const ROT_DRAG_MIN_CUTOFF = 1.5;
-        const ROT_DRAG_BETA = 0.03;
-        const ROT_DRAG_DERIVATIVE_CUTOFF = 1;
+        const ROT_DRAG_DEFAULTS = {
+            minCutoff: 1.5, beta: 0.03, dCutoff: 1,
+            deadZonePx: 6, resumePx: 12, maxDegPerSec: 540, snapDeg: 15,
+        };
+
+        function rotDragOptions(options) {
+            const out = Object.assign({}, ROT_DRAG_DEFAULTS);
+            if (options) {
+                for (const k in ROT_DRAG_DEFAULTS) {
+                    if (typeof options[k] === "number" && isFinite(options[k])) out[k] = options[k];
+                }
+            }
+            return out;
+        }
 
         function lowPassAlpha(cutoff, deltaTime) {
             const tau = 1 / (2 * Math.PI * cutoff);
             return 1 / (1 + tau / deltaTime);
         }
 
-        function filterRotDragCursor(cursorPoint, el, coordTarget) {
+        function filterRotDragCursor(cursorPoint, el, coordTarget, opt) {
             const now = Date.now();
             const filter = el.data('rot_drag_filter');
             const deltaTime = Math.max((now - filter.time) / 1000, 1 / 120);
@@ -1978,8 +2011,7 @@
                 x: (cursorPoint.x - filter.raw.x) / deltaTime,
                 y: (cursorPoint.y - filter.raw.y) / deltaTime
             };
-            const derivativeAlpha = lowPassAlpha(ROT_DRAG_DERIVATIVE_CUTOFF,
-                deltaTime);
+            const derivativeAlpha = lowPassAlpha(opt.dCutoff, deltaTime);
             filter.velocity.x += derivativeAlpha *
                 (rawVelocity.x - filter.velocity.x);
             filter.velocity.y += derivativeAlpha *
@@ -1988,8 +2020,7 @@
             const unitsPerPixel = coordTarget.getFromScreenDistance(1);
             const speed = Snap.len(0, 0, filter.velocity.x, filter.velocity.y) /
                 unitsPerPixel;
-            const alpha = lowPassAlpha(ROT_DRAG_MIN_CUTOFF + ROT_DRAG_BETA *
-                speed, deltaTime);
+            const alpha = lowPassAlpha(opt.minCutoff + opt.beta * speed, deltaTime);
             filter.point.x += alpha * (cursorPoint.x - filter.point.x);
             filter.point.y += alpha * (cursorPoint.y - filter.point.y);
             filter.raw = cursorPoint;
@@ -1998,7 +2029,10 @@
             return filter.point;
         }
 
-        function startRotDrag(x, y, ev, el, coordTarget, limits) {
+        function startRotDrag(x, y, ev, el, coordTarget, limits, options) {
+            const opt = options || rotDragOptions();
+            // D16: a deferred end of the previous gesture is completed first, in order
+            if (el.data('rot_drag_end_pending') !== undefined) finishRotDrag(el);
             if (el.data("active")) return;
             el.data("active", true);
             el.data('s', true);
@@ -2018,26 +2052,33 @@
             el.data('ocm', cm);
             el.data('lcm', cm);
             const delta = Snap.len(cursorPoint.x, cursorPoint.y, cm.x, cm.y);
-            const deadZone = coordTarget.getFromScreenDistance(6);
+            const deadZone = coordTarget.getFromScreenDistance(opt.deadZonePx);
             el.data('delta', delta);
             el.data('rot_drag_rotation_active', delta > deadZone);
+            el.data('rot_drag_raw_angle', 0); // unsnapped, unlimited rotation of this gesture
+            el.data('rot_drag_angle', 0); // rotation applied in this gesture
             el.data('angle', 0);
             el.data('ang_hist', []);
             eve(["drag", "rotDrag", "select", "start"], el, [localMatrix]);
             el.data('s', false);
         }
 
-        function rotDragOp(xxdx, xxdy, ax, ay, el, coordTarget, limits) {
+        function rotDragOp(xxdx, xxdy, ax, ay, el, coordTarget, limits, options, ev) {
+            const opt = options || rotDragOptions();
             const cursorPoint = el.getCursorPoint(ax, ay, coordTarget);
             const filter = el.data('rot_drag_filter');
+            if (!filter) return; // no gesture in progress
             const previousFilteredPoint = {x: filter.point.x, y: filter.point.y};
-            const filteredPoint = filterRotDragCursor(cursorPoint, el, coordTarget);
+            const filteredPoint = filterRotDragCursor(cursorPoint, el, coordTarget, opt);
+            const translateOnly = !!(ev && ev.shiftKey);
+            const rotateOnly = !translateOnly && !!(ev && ev.altKey);
+            const snapAngle = !!(ev && (ev.ctrlKey || ev.metaKey));
             const pt = el.paper.node.createSVGPoint();
 
             const lp = el.data('lp');
             const last_cm = el.data("lcm");
-            const deadZone = coordTarget.getFromScreenDistance(6);
-            const resumeDistance = coordTarget.getFromScreenDistance(12);
+            const deadZone = coordTarget.getFromScreenDistance(opt.deadZonePx);
+            const resumeDistance = coordTarget.getFromScreenDistance(opt.resumePx);
             const lever = {x: lp.x - last_cm.x, y: lp.y - last_cm.y};
             const displacement = {x: cursorPoint.x - lp.x, y: cursorPoint.y - lp.y};
             const filteredDisplacement = {
@@ -2065,10 +2106,23 @@
                 lever.y * filteredDisplacement.x;
             const dotProduct = leverSquared + filteredDisplacement.x * lever.x +
                 filteredDisplacement.y * lever.y;
-            let angle_incr = rotationActive ?
+            const rotate = rotationActive && !translateOnly;
+            let angle_incr = rotate ?
                 Math.atan2(crossProduct, dotProduct) * 180 / Math.PI : 0;
-            const maxAngleStep = 540 * el.data('rot_drag_filter').deltaTime;
+            const maxAngleStep = opt.maxDegPerSec * el.data('rot_drag_filter').deltaTime;
             angle_incr = Math.max(-maxAngleStep, Math.min(maxAngleStep, angle_incr));
+            // Snapping and angle limits act on the gesture's accumulated rotation.
+            const raw_angle = el.data('rot_drag_raw_angle') + angle_incr;
+            el.data('rot_drag_raw_angle', raw_angle);
+            const applied_angle = el.data('rot_drag_angle');
+            let target_angle = raw_angle;
+            if (snapAngle && opt.snapDeg > 0) target_angle = Math.round(raw_angle / opt.snapDeg) * opt.snapDeg;
+            if (limits) {
+                if (typeof limits.minAngle === "number") target_angle = Math.max(limits.minAngle, target_angle);
+                if (typeof limits.maxAngle === "number") target_angle = Math.min(limits.maxAngle, target_angle);
+            }
+            angle_incr = rotate ? target_angle - applied_angle : 0;
+            el.data('rot_drag_angle', applied_angle + angle_incr);
             const angleRadians = angle_incr * Math.PI / 180;
             const cos = Math.cos(angleRadians);
             const sin = Math.sin(angleRadians);
@@ -2076,10 +2130,21 @@
                 x: cos * lever.x - sin * lever.y,
                 y: sin * lever.x + cos * lever.y
             };
-            const translation = {
+            const translation = rotateOnly ? {x: 0, y: 0} : {
                 x: displacement.x - (rotatedLever.x - lever.x),
                 y: displacement.y - (rotatedLever.y - lever.y)
             };
+            if (limits) {
+                if (limits.axis === "x") translation.y = 0;
+                if (limits.axis === "y") translation.x = 0;
+                const b = limits.bounds;
+                if (b) {
+                    const cx = Math.max(b.x, Math.min(b.x + b.width, last_cm.x + translation.x));
+                    const cy = Math.max(b.y, Math.min(b.y + b.height, last_cm.y + translation.y));
+                    translation.x = cx - last_cm.x;
+                    translation.y = cy - last_cm.y;
+                }
+            }
 
             const pivot = el.paper.node.createSVGPoint();
             pivot.x = last_cm.x;
@@ -2099,22 +2164,47 @@
             last_cm.y += translation.y;
             el.data("lcm", last_cm);
             el.data('lp', cursorPoint);
+            // Feedback for UIs (R-09): gesture rotation (deg), whether rotation is engaged, the
+            // pivot (centre of mass) and the cursor, both in coordTarget units.
+            eve(["drag", "rotDrag", "select", "on"], el, el.data('rot_drag_angle'),
+                rotate, {x: last_cm.x, y: last_cm.y}, {x: cursorPoint.x, y: cursorPoint.y});
         }
+
+        const ROT_DRAG_MIN_GESTURE_MS = 200;
 
         function endRotDrag(ev, el) {
             if (el.data("active")) {
-                while (el.data('s') || (Date.now() - el.data('t') < 200)) {
+                // D16: a gesture shorter than 200 ms used to busy-wait here, blocking the main
+                // thread. Keep the 200 ms semantic by deferring the end instead.
+                const wait = ROT_DRAG_MIN_GESTURE_MS - (Date.now() - el.data('t'));
+                if (wait > 0) {
+                    const gesture = el.data('t');
+                    if (el.data('rot_drag_end_pending') !== gesture) {
+                        el.data('rot_drag_end_pending', gesture);
+                        mina.setTimeout(function () {
+                            // a later gesture may have flushed this end already
+                            if (el.data('rot_drag_end_pending') === gesture) finishRotDrag(el);
+                        }, wait);
+                    }
+                    return;
                 }
-
-                const cur_matrix = el.getLocalMatrix(STRICT_MODE);
-                const old_matrix = el.data('ot');
-                el.updateBBoxCache();
-                eve(["drag", "rotDrag", "select", "end"], el,
-                    [cur_matrix, old_matrix]);
-                el.data("active", false);
-                el.removeData('rot_drag_filter');
-                el.removeData('rot_drag_rotation_active');
+                finishRotDrag(el);
             }
+        }
+
+        function finishRotDrag(el) {
+            el.removeData('rot_drag_end_pending');
+            if (!el.data("active")) return;
+            const cur_matrix = el.getLocalMatrix(STRICT_MODE);
+            const old_matrix = el.data('ot');
+            el.updateBBoxCache();
+            eve(["drag", "rotDrag", "select", "end"], el,
+                [cur_matrix, old_matrix]);
+            el.data("active", false);
+            el.removeData('rot_drag_filter');
+            el.removeData('rot_drag_rotation_active');
+            el.removeData('rot_drag_raw_angle');
+            el.removeData('rot_drag_angle');
         }
 
         _.svgPoint = function (x, y, node) {
@@ -2837,6 +2927,8 @@
             if (external_bBox.height && external_bBox.width) {
                 let bBox = this.getBBox();
 
+                if (!bBox) return this;;
+
                 let x_scale = external_bBox.width / bBox.width;
                 let y_scale = external_bBox.height / bBox.height;
 
@@ -2915,6 +3007,8 @@
 
             if (external_bBox.height && external_bBox.width) {
                 let bBox = this.getBBox();
+
+                if (!bBox) return this;
 
                 let x_scale = external_bBox.width / bBox.width;
                 let y_scale = external_bBox.height / bBox.height;
@@ -3150,6 +3244,7 @@
             }
 
             if (typeof style === "object") {
+                let visibility_changed = false;
                 for (let style_name in style) {
                     if (style.hasOwnProperty(style_name)) {
                         if (style_name === "imageFill") {
@@ -3188,12 +3283,15 @@
                                     that.node.style[style_name] = important ?
                                         cleanStyle + " !important" : cleanStyle;
                                 }
+                                if (property === "display" || property === "visibility") visibility_changed = true;
 
                             }
                         }
 
                     }
                 }
+                //hiding/showing changes what ancestors' skip_hidden bboxes include
+                if (visibility_changed) that.clearHiddenCHull();
                 if (that.hasPartner()) that.setPartnerStyle(style);
             }
 
@@ -5189,6 +5287,47 @@
          * @param {Snap.Element} [defs] Optional defs element to include.
          * @returns {string} Complete SVG markup string.
          */
+        // Properties a stylesheet commonly sets on SVG content. A standalone copy (an image) cannot see
+        // stylesheets outside the svg, e.g. a cross-origin <link> in a page or shadow root, whose rules
+        // cannot even be read; their effect is copied from the computed style instead.
+        const BAKED_STYLE_PROPERTIES = ["fill", "fill-opacity", "fill-rule", "stroke", "stroke-width",
+            "stroke-opacity", "stroke-dasharray", "stroke-linecap", "stroke-linejoin", "opacity", "display",
+            "visibility", "font-family", "font-size", "font-weight", "font-style", "text-anchor"];
+
+        /**
+         * SVG markup of a node in which elements with a class carry their computed values of
+         * BAKED_STYLE_PROPERTIES inline, so it renders as on screen without the page's stylesheets.
+         * Works on a clone; the live document is not changed. Without a window (node), plain markup.
+         * @param {Snap.Element} element Element to serialize.
+         * @param {boolean} [inner=false] Serialize the children only.
+         * @returns {string} Markup.
+         */
+        function standaloneMarkup(element, inner) {
+            const node = element.node;
+            const win = node.ownerDocument && node.ownerDocument.defaultView;
+            if (!win || !win.getComputedStyle || !win.XMLSerializer) {
+                return inner ? element.innerSVG() : element.outerSVG();
+            }
+            const clone = node.cloneNode(true);
+            const originals = [node, ...node.querySelectorAll("[class]")];
+            const copies = [clone, ...clone.querySelectorAll("[class]")];
+            for (let i = 0; i < originals.length; i++) {
+                if (!originals[i].getAttribute("class") || !copies[i].style) continue;
+                const computed = win.getComputedStyle(originals[i]);
+                for (const prop of BAKED_STYLE_PROPERTIES) {
+                    let value = computed.getPropertyValue(prop);
+                    if (!value) continue;
+                    // A paint server must stay a local reference (#id) in the standalone copy.
+                    value = value.replace(/url\((["']?)[^#"')]*#/g, "url($1#");
+                    copies[i].style.setProperty(prop, value);
+                }
+            }
+            const serializer = new win.XMLSerializer();
+            return inner
+                ? Array.from(clone.childNodes).map((child) => serializer.serializeToString(child)).join("")
+                : serializer.serializeToString(clone);
+        }
+
         Element.prototype.svgEncapsulate = function (element, width, height, inner, x, y, view_width, view_height, defs) {
             view_width = view_width || width;
             view_height = view_height || height;
@@ -5198,14 +5337,31 @@
             let svg_data = "<svg xmlns=\"http://www.w3.org/2000/svg\" x=\"0\" y=\"0\" width=\"" + width + "\" height=\"" + height + "\" " + "viewBox=\"" + x + " " + y + " " + view_width + " " + view_height + "\"" + ">";
 
             defs = defs || Snap._.getSomeDefs(this.paper);  //this.gui.def_resources;
-            let defsSVG = defs.outerSVG();
+            if (!defs.node) defs = Snap(defs); // D39: getSomeDefs returns a DOM node, not an Element
+            let defsSVG = standaloneMarkup(defs);
             if (!defsSVG.startsWith("<defs")) {
                 svg_data += "<defs>" + defsSVG + "</defs>";
             } else {
                 svg_data += defsSVG;
             }
 
-            svg_data += (inner) ? element.innerSVG() : element.outerSVG();
+            // Class-based fills, fonts, etc. come from <style> blocks of the source SVG. The standalone copy
+            // cannot see them, so carry them over (skipping any that are serialized with defs or the element).
+            let root_svg = element.node;
+            while (root_svg && root_svg.ownerSVGElement) root_svg = root_svg.ownerSVGElement;
+            if (root_svg && root_svg.querySelectorAll) {
+                const styles = root_svg.querySelectorAll("style");
+                for (let i = 0; i < styles.length; i++) {
+                    const style_node = styles[i];
+                    if (element.node.contains(style_node) || (defs.node && defs.node.contains(style_node))) continue;
+                    const css = style_node.textContent;
+                    if (css && css.trim()) {
+                        svg_data += "<style><![CDATA[" + css.split("]]>").join("]]]]><![CDATA[>") + "]]></style>";
+                    }
+                }
+            }
+
+            svg_data += standaloneMarkup(element, inner);
             svg_data += "</svg>";
 
             return svg_data;
@@ -5226,7 +5382,7 @@
         Element.prototype.svgEncapsulateBox = function (element, border, width, height, bbox, defs) {
             border = border || 0;
             bbox = bbox || element.getBBoxApprox();
-            width = width || bbox.with + 2 * border;
+            width = width || bbox.width + 2 * border;
             height = height || bbox.height + 2 * border;
 
             return this.svgEncapsulate(element, width, height, false, bbox.x - border, bbox.y - border, bbox.width + 2 * border, bbox.height + 2 * border, defs);
@@ -5264,14 +5420,35 @@
                 }
                 // console.log("ratios", width / height, bbox.width / bbox.height);
             }
+            if (!width) {
+                bbox = this.getBBoxApprox();
+                width = bbox.width + 2 * border;
+                height = bbox.height + 2 * border;
+            }
+            // The canvas and the returned ImageData need whole pixel dimensions.
+            width = Math.max(1, Math.round(width));
+            height = Math.max(1, Math.ceil(height));
+
             // getBitmap may be called while an element is hidden using either display or visibility.
-            // Force a visible snapshot state, then restore both attributes immediately.
-            let disp = this.attr("display");
-            let visibility = this.attr("visibility");
-            this.attr({display: "", visibility: "visible"});
-            let svg_data = this.svgEncapsulateBox(this, border, width, height,
-                bbox, defs);
-            this.attr({display: disp, visibility: visibility});
+            // Force a visible snapshot state on the node itself, then restore its exact previous markup
+            // (reading the values back through attr() would write computed/inherited values onto the element).
+            const node = this.node;
+            const old_style = node.getAttribute("style");
+            const old_display = node.getAttribute("display");
+            const old_visibility = node.getAttribute("visibility");
+            if (old_display !== null) node.removeAttribute("display");
+            if (old_visibility !== null) node.removeAttribute("visibility");
+            if (node.style.display === "none") node.style.display = "";
+            node.style.visibility = "visible";
+            let svg_data;
+            try {
+                svg_data = this.svgEncapsulateBox(this, border, width, height,
+                    bbox, defs);
+            } finally {
+                if (old_style === null) node.removeAttribute("style"); else node.setAttribute("style", old_style);
+                if (old_display !== null) node.setAttribute("display", old_display);
+                if (old_visibility !== null) node.setAttribute("visibility", old_visibility);
+            }
 
             let canvas = document.createElement("canvas");
 

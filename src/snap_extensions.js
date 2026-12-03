@@ -1473,7 +1473,8 @@
             }).replace(/&[a-zA-Z0-9#]+;/g, function (match) {
                 return htmlEntities[match] || match;
             });
-            return result.replace(/ /g, '_');
+            return result;
+            // return result.replace(/ /g, '_');
 
         };
 

@@ -2033,22 +2033,92 @@
 
 
         //MeasureText
-        Snap.measureTextClientRect = function (text_el) {
-            if (!Snap._.measureSVG) {
-                Snap._.measureSVG = Snap(100, 100).attr("style", "position:absolute;left:-9999px;top:-9999px; pointer-events:none");
+        // Appends a laid-out copy of the text (without its own transform) to the hidden measuring SVG.
+        function appendTextMeasureClone(text_el, extra_props) {
+            let measure = Snap._.measureSVG;
+            // The cached SVG may have been detached (e.g. body cleared), which makes every rect 0.
+            if (!measure || !measure.node.isConnected) {
+                measure && measure.node.remove();
+                measure = Snap._.measureSVG = Snap(100, 100).attr("style", "position:absolute;left:-9999px;top:-9999px;visibility:hidden;pointer-events:none");
             }
-            let temp_clone = text_el.node.cloneNode(true);
+            const temp_clone = text_el.node.cloneNode(true);
             temp_clone.removeAttribute("transform");
-            Snap._.measureSVG.node.appendChild(temp_clone);
-            const rect = temp_clone.getBoundingClientRect();
-            const parent_rect = Snap._.measureSVG.node.getBoundingClientRect();
-            temp_clone.remove();
-            return {
-                left: rect.left - parent_rect.left, top: rect.top - parent_rect.top,
-                width: rect.width, height: rect.height
-            };
-
+            // Carry over the font so the clone lays out like the original outside its CSS context.
+            try {
+                const cs = Snap.window().getComputedStyle(text_el.node);
+                ["font-family", "font-size", "font-weight", "font-style", "letter-spacing"]
+                    .concat(extra_props || []).forEach(function (p) {
+                    cs.getPropertyValue(p) && temp_clone.style.setProperty(p, cs.getPropertyValue(p));
+                });
+            } catch (e) {
+            }
+            // getBBox ignores paint, but force a normal appearance anyway.
+            temp_clone.style.setProperty("fill", "#000");
+            temp_clone.style.setProperty("stroke", "none");
+            temp_clone.style.setProperty("opacity", "1");
+            temp_clone.style.setProperty("visibility", "visible");
+            temp_clone.style.setProperty("display", "inline");
+            measure.node.appendChild(temp_clone);
+            return temp_clone;
         }
+
+        Snap.measureTextClientRect = function (text_el) {
+            const temp_clone = appendTextMeasureClone(text_el);
+            let box;
+            try {
+                box = temp_clone.getBBox();
+            } finally {
+                temp_clone.remove();
+            }
+            return {left: box.x, top: box.y, width: box.width, height: box.height};
+        }
+
+        /**
+         * Measures the alphabetic baseline of the first line of a text element, independently of its
+         * `dominant-baseline`. The line is laid out twice in the hidden measuring SVG: as is, and with an alphabetic
+         * baseline anchored at y = 0. The difference between the two boxes is the baseline position.
+         *
+         * @function Snap.measureTextBaseline
+         * @param {Element} text_el A text or tspan element.
+         * @returns {{x: number, y: number}|null} Baseline point in the element's local coordinates (before its own
+         * transform), or null when the text is empty or can't be measured.
+         */
+        Snap.measureTextBaseline = function (text_el) {
+            if (!text_el || !text_el.node) return null;
+            const line = appendTextMeasureClone(text_el, ["dominant-baseline"]);
+            let probe;
+            try {
+                // Keep only the first line (the first element child, when the text is split into lines).
+                const first_child = line.firstElementChild;
+                if (first_child) {
+                    Array.from(line.childNodes).forEach(function (n) {
+                        if (n !== first_child) n.remove();
+                    });
+                }
+
+                probe = line.cloneNode(true);
+                const probe_nodes = [probe].concat(Array.from(probe.querySelectorAll("*")));
+                probe_nodes.forEach(function (n) {
+                    ["x", "y", "dx", "dy"].forEach(function (a) {
+                        n.removeAttribute(a);
+                    });
+                    n.style && n.style.setProperty("dominant-baseline", "alphabetic");
+                    n.setAttribute("dominant-baseline", "alphabetic");
+                });
+                line.parentNode.appendChild(probe);
+
+                const line_box = line.getBBox();
+                const probe_box = probe.getBBox();
+                if (!line_box.width || !probe_box.height) return null;
+                const y = line_box.y - probe_box.y;
+                return Number.isFinite(y) ? {x: line_box.x, y: y} : null;
+            } catch (e) {
+                return null;
+            } finally {
+                line.remove();
+                probe && probe.remove();
+            }
+        };
 
         // Note: Paper.prototype.el method is now defined in paper-class.js
         // Note: Element.prototype.children and toJSON methods (and jsonFiller helper) are now defined in element-class.js
@@ -2098,6 +2168,8 @@
                 } else {
                     this.node.style[style] = value;
                 }
+                //hiding/showing changes what ancestors' skip_hidden bboxes include
+                if ((css === "display" || css === "visibility") && this.clearHiddenCHull) this.clearHiddenCHull();
             } else if (css === "transform" && !(is(this.node, "SVGElement"))) {
                 this.node.style[style] = value;
             } else {
